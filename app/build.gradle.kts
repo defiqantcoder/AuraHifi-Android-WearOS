@@ -76,6 +76,7 @@ dependencies {
     implementation(libs.androidx.media3.common)
     implementation(libs.play.services.wearable)
     implementation(libs.kotlinx.coroutines.play.services)
+    implementation(libs.androidx.wear.remote.interactions)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)

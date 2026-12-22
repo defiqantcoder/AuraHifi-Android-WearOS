@@ -176,6 +176,10 @@
     <string name="settings_crossfade_format">CROSSFADE: %1$d s</string>
     <string name="settings_speed_format">PLAYBACK SPEED: %1$.2fx</string>
     <string name="settings_security_heading">KEYSTORE SECURITY</string>
+    <string name="settings_wear_heading">WEAR OS COMPANION</string>
+    <string name="settings_wear_auto_launch_title">Auto-Launch Watch App</string>
+    <string name="settings_wear_auto_launch_desc">Open AuraHiFi on your watch when the phone app starts</string>
+    <string name="settings_wear_launch_now">Launch Watch App Now</string>
     <string name="settings_keystore_present">Gemini API key encrypted in Android Keystore</string>
     <string name="settings_keystore_empty">No cloud API keys stored</string>
 

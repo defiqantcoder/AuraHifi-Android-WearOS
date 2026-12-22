@@ -29,6 +29,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 /**
@@ -311,6 +312,58 @@ class PhoneWearSyncService : WearableListenerService() {
                 isConnected = true,
             )
         }
+
+        fun isAutoLaunchEnabled(context: Context): Boolean =
+            context.applicationContext
+                .getSharedPreferences(WEAR_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_LAUNCH_WEAR, true)
+
+        fun setAutoLaunchEnabled(context: Context, enabled: Boolean) {
+            context.applicationContext
+                .getSharedPreferences(WEAR_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_AUTO_LAUNCH_WEAR, enabled)
+                .apply()
+        }
+
+        /**
+         * Launches the Wear OS companion app automatically on connected watches using BOTH:
+         * 1. Official `RemoteActivityHelper` (`vibeplay://watch/open` deep link — bypasses Wear OS BAL restrictions)
+         * 2. Direct `MessageClient` `/vibeplay/launch_wear` trigger (handled by `WearLaunchListenerService`)
+         */
+        fun launchWearCompanion(context: Context) {
+            val appCtx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                val nodes = runCatching {
+                    Wearable.getNodeClient(appCtx).connectedNodes.await()
+                }.getOrDefault(emptyList())
+
+                if (nodes.isEmpty()) return@launch
+
+                // Strategy 1: Official AndroidX RemoteActivityHelper (preferred on Wear OS 3–5)
+                runCatching {
+                    val helper = androidx.wear.remote.interactions.RemoteActivityHelper(appCtx)
+                    val remoteIntent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                        addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                        data = android.net.Uri.parse("vibeplay://watch/open")
+                    }
+                    nodes.forEach { node ->
+                        runCatching { helper.startRemoteActivity(remoteIntent, node.id) }
+                    }
+                }
+
+                // Strategy 2: Direct MessageClient wake-up to WearLaunchListenerService
+                val msgClient = Wearable.getMessageClient(appCtx)
+                nodes.forEach { node ->
+                    runCatching {
+                        msgClient.sendMessage(node.id, WearSyncPaths.LAUNCH_WEAR, ByteArray(0))
+                    }
+                }
+            }
+        }
+
+        private const val WEAR_PREFS = "vibeplay_wear_prefs"
+        private const val KEY_AUTO_LAUNCH_WEAR = "auto_launch_wear"
 
         fun publishPlaybackState(context: Context, graph: VibePlayAppGraph) {
             CoroutineScope(Dispatchers.IO).launch {

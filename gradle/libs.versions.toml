@@ -15,6 +15,7 @@ media3 = "1.5.0"
 documentfile = "1.0.1"
 
 wearCompose = "1.4.0"
+wearRemoteInteractions = "1.1.0"
 horologist = "0.6.20"
 playServicesWearable = "19.0.0"
 
@@ -53,6 +54,7 @@ androidx-media3-common = { group = "androidx.media3", name = "media3-common", ve
 androidx-wear-compose-foundation = { group = "androidx.wear.compose", name = "compose-foundation", version.ref = "wearCompose" }
 androidx-wear-compose-material = { group = "androidx.wear.compose", name = "compose-material", version.ref = "wearCompose" }
 androidx-wear-compose-navigation = { group = "androidx.wear.compose", name = "compose-navigation", version.ref = "wearCompose" }
+androidx-wear-remote-interactions = { group = "androidx.wear", name = "wear-remote-interactions", version.ref = "wearRemoteInteractions" }
 horologist-compose-layout = { group = "com.google.android.horologist", name = "horologist-compose-layout", version.ref = "horologist" }
 horologist-compose-material = { group = "com.google.android.horologist", name = "horologist-compose-material", version.ref = "horologist" }
 play-services-wearable = { group = "com.google.android.gms", name = "play-services-wearable", version.ref = "playServicesWearable" }

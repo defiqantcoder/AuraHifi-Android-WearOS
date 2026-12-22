@@ -11,6 +11,7 @@ object WearSyncPaths {
     const val TRANSPORT_COMMAND = "/vibeplay/transport_command"
     const val GET_OUTPUT_DEVICES = "/vibeplay/get_output_devices"
     const val SET_OUTPUT_DEVICE = "/vibeplay/set_output_device"
+    const val LAUNCH_WEAR = "/vibeplay/launch_wear"
     const val LIBRARY_SNAPSHOT = "/vibeplay/library_snapshot"
 }
 

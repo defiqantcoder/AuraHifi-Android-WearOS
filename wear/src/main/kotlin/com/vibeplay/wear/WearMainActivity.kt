@@ -1,5 +1,6 @@
 package com.vibeplay.wear
 
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -7,6 +8,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,9 +20,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -44,13 +49,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.rotary.onRotaryScrollEvent
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavType
+import androidx.navigation.navArgument
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberScalingLazyListState
@@ -58,14 +68,19 @@ import androidx.wear.compose.material.Button
 import androidx.wear.compose.material.ButtonDefaults
 import androidx.wear.compose.material.Chip
 import androidx.wear.compose.material.ChipDefaults
+import androidx.wear.compose.material.HorizontalPageIndicator
 import androidx.wear.compose.material.Icon
 import androidx.wear.compose.material.MaterialTheme
+import androidx.wear.compose.material.PageIndicatorState
 import androidx.wear.compose.material.PositionIndicator
 import androidx.wear.compose.material.Scaffold
 import androidx.wear.compose.material.Text
 import androidx.wear.compose.material.TimeText
 import androidx.wear.compose.material.Vignette
 import androidx.wear.compose.material.VignettePosition
+import androidx.wear.compose.navigation.SwipeDismissableNavHost
+import androidx.wear.compose.navigation.composable
+import androidx.wear.compose.navigation.rememberSwipeDismissableNavController
 import com.vibeplay.core.sync.BrowseType
 import com.vibeplay.core.sync.DataLayerWearSyncClient
 import com.vibeplay.core.sync.TransportAction
@@ -77,17 +92,21 @@ import com.vibeplay.wear.ui.theme.WearAuraTheme
 import com.vibeplay.wear.ui.theme.WearMonoSmall
 import kotlinx.coroutines.launch
 
-private sealed interface WearScreen {
-    data object NowPlaying : WearScreen
-    data object BrowseHub : WearScreen
-    data class ListPicker(
-        val title: String,
-        val browseType: BrowseType,
-        val parentId: String? = null,
-        val contextType: BrowseType? = null,
-        val contextId: String? = null,
-    ) : WearScreen
-    data object VolumeDac : WearScreen
+private const val ROUTE_HOME = "home"
+private const val ROUTE_LIST = "list/{title}/{browseType}?parentId={parentId}&contextType={contextType}&contextId={contextId}"
+
+private fun listRoute(
+    title: String,
+    browseType: BrowseType,
+    parentId: String? = null,
+    contextType: BrowseType? = null,
+    contextId: String? = null,
+): String {
+    val encTitle = Uri.encode(title)
+    val encParent = Uri.encode(parentId.orEmpty())
+    val encCtxType = contextType?.name.orEmpty()
+    val encCtxId = Uri.encode(contextId.orEmpty())
+    return "list/$encTitle/${browseType.name}?parentId=$encParent&contextType=$encCtxType&contextId=$encCtxId"
 }
 
 class WearMainActivity : ComponentActivity() {
@@ -104,76 +123,140 @@ class WearMainActivity : ComponentActivity() {
 
 @Composable
 private fun WearAppShell(syncClient: DataLayerWearSyncClient) {
+    val navController = rememberSwipeDismissableNavController()
     val scope = rememberCoroutineScope()
     val playbackState by syncClient.playbackState.collectAsStateWithLifecycle(
         initialValue = WearPlaybackState(isConnected = false),
     )
 
-    var backStack by remember { mutableStateOf<List<WearScreen>>(listOf(WearScreen.NowPlaying)) }
-    val currentScreen = backStack.last()
+    // Root horizontal pager: 0 = Browse Hub, 1 = Now Playing (default), 2 = Volume & DAC
+    val pagerState = rememberPagerState(initialPage = 1, pageCount = { 3 })
 
-    fun push(screen: WearScreen) {
-        backStack = backStack + screen
-    }
+    SwipeDismissableNavHost(
+        navController = navController,
+        startDestination = ROUTE_HOME,
+    ) {
+        composable(ROUTE_HOME) {
+            val indicatorState = remember(pagerState) {
+                object : PageIndicatorState {
+                    override val pageCount: Int get() = pagerState.pageCount
+                    override val pageOffset: Float get() = pagerState.currentPageOffsetFraction
+                    override val selectedPage: Int get() = pagerState.currentPage
+                }
+            }
 
-    fun pop() {
-        if (backStack.size > 1) {
-            backStack = backStack.dropLast(1)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(WearAuraColors.OledBlack),
+            ) {
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    when (page) {
+                        0 -> WearBrowseHubPage(
+                            onBackToNowPlaying = {
+                                scope.launch { pagerState.animateScrollToPage(1) }
+                            },
+                            onSelectCategory = { title, type ->
+                                navController.navigate(listRoute(title, type))
+                            },
+                        )
+
+                        1 -> WearNowPlayingPage(
+                            state = playbackState,
+                            onTogglePlayPause = {
+                                scope.launch { syncClient.sendTransport(TransportAction.TOGGLE_PLAY_PAUSE) }
+                            },
+                            onPrev = {
+                                scope.launch { syncClient.sendTransport(TransportAction.PREV) }
+                            },
+                            onNext = {
+                                scope.launch { syncClient.sendTransport(TransportAction.NEXT) }
+                            },
+                            onOpenBrowse = {
+                                scope.launch { pagerState.animateScrollToPage(0) }
+                            },
+                            onOpenQueue = {
+                                navController.navigate(listRoute("Queue", BrowseType.QUEUE))
+                            },
+                            onOpenVolume = {
+                                scope.launch { pagerState.animateScrollToPage(2) }
+                            },
+                        )
+
+                        else -> WearVolumeDacPage(
+                            syncClient = syncClient,
+                            onBackToNowPlaying = {
+                                scope.launch { pagerState.animateScrollToPage(1) }
+                            },
+                        )
+                    }
+                }
+
+                HorizontalPageIndicator(
+                    pageIndicatorState = indicatorState,
+                    selectedColor = WearAuraColors.SignalAmber,
+                    unselectedColor = WearAuraColors.Divider,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 6.dp),
+                )
+            }
         }
-    }
 
-    when (val screen = currentScreen) {
-        WearScreen.NowPlaying -> WearNowPlayingScreen(
-            state = playbackState,
-            onTogglePlayPause = {
-                scope.launch { syncClient.sendTransport(TransportAction.TOGGLE_PLAY_PAUSE) }
-            },
-            onPrev = {
-                scope.launch { syncClient.sendTransport(TransportAction.PREV) }
-            },
-            onNext = {
-                scope.launch { syncClient.sendTransport(TransportAction.NEXT) }
-            },
-            onOpenBrowse = { push(WearScreen.BrowseHub) },
-            onOpenVolume = { push(WearScreen.VolumeDac) },
-            onOpenQueue = {
-                push(WearScreen.ListPicker("QUEUE", BrowseType.QUEUE))
-            },
-        )
+        composable(
+            route = ROUTE_LIST,
+            arguments = listOf(
+                navArgument("title") { type = NavType.StringType },
+                navArgument("browseType") { type = NavType.StringType },
+                navArgument("parentId") { type = NavType.StringType; defaultValue = "" },
+                navArgument("contextType") { type = NavType.StringType; defaultValue = "" },
+                navArgument("contextId") { type = NavType.StringType; defaultValue = "" },
+            ),
+        ) { entry ->
+            val title = entry.arguments?.getString("title").orEmpty()
+            val browseType = entry.arguments?.getString("browseType")
+                ?.let { runCatching { BrowseType.valueOf(it) }.getOrNull() }
+                ?: BrowseType.SONGS
+            val parentId = entry.arguments?.getString("parentId")?.ifBlank { null }
+            val contextType = entry.arguments?.getString("contextType")
+                ?.ifBlank { null }
+                ?.let { runCatching { BrowseType.valueOf(it) }.getOrNull() }
+            val contextId = entry.arguments?.getString("contextId")?.ifBlank { null }
 
-        WearScreen.BrowseHub -> WearBrowseHubScreen(
-            onBack = { pop() },
-            onSelectCategory = { title, type ->
-                push(WearScreen.ListPicker(title, type))
-            },
-        )
-
-        is WearScreen.ListPicker -> WearListPickerScreen(
-            screen = screen,
-            syncClient = syncClient,
-            onBack = { pop() },
-            onOpenChild = { child -> push(child) },
-            onPlayTriggered = {
-                backStack = listOf(WearScreen.NowPlaying)
-            },
-        )
-
-        WearScreen.VolumeDac -> WearVolumeDacScreen(
-            syncClient = syncClient,
-            onBack = { pop() },
-        )
+            WearListPickerScreen(
+                title = title,
+                browseType = browseType,
+                parentId = parentId,
+                contextType = contextType,
+                contextId = contextId,
+                syncClient = syncClient,
+                onBack = { navController.popBackStack() },
+                onOpenChild = { childTitle, childType, childParent, childCtxType, childCtxId ->
+                    navController.navigate(
+                        listRoute(childTitle, childType, childParent, childCtxType, childCtxId),
+                    )
+                },
+                onPlayTriggered = {
+                    navController.popBackStack(ROUTE_HOME, inclusive = false)
+                    scope.launch { pagerState.animateScrollToPage(1) }
+                },
+            )
+        }
     }
 }
 
 @Composable
-private fun WearNowPlayingScreen(
+private fun WearNowPlayingPage(
     state: WearPlaybackState,
     onTogglePlayPause: () -> Unit,
     onPrev: () -> Unit,
     onNext: () -> Unit,
     onOpenBrowse: () -> Unit,
-    onOpenVolume: () -> Unit,
     onOpenQueue: () -> Unit,
+    onOpenVolume: () -> Unit,
 ) {
     val progress = if (state.durationMs > 0L) {
         (state.positionMs.toFloat() / state.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -190,7 +273,6 @@ private fun WearNowPlayingScreen(
                 .fillMaxSize()
                 .background(WearAuraColors.OledBlack),
         ) {
-            // Circular Edge Signal Amber Progress Ring
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
@@ -216,7 +298,7 @@ private fun WearNowPlayingScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 18.dp, vertical = 26.dp),
+                    .padding(horizontal = 18.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
@@ -226,6 +308,7 @@ private fun WearNowPlayingScreen(
                         .clip(CircleShape)
                         .background(WearAuraColors.SurfaceElevated)
                         .border(1.dp, WearAuraColors.Divider, CircleShape)
+                        .clickable(onClick = onOpenVolume)
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                 ) {
                     Text(
@@ -259,72 +342,109 @@ private fun WearNowPlayingScreen(
                     )
                 }
 
-                // Transport Controls
+                // Transport Controls (larger hit targets for watch use)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.SkipPrevious,
-                        contentDescription = stringResource(R.string.wear_cd_prev),
-                        tint = WearAuraColors.OnSurface,
+                    Box(
                         modifier = Modifier
-                            .size(24.dp)
+                            .size(36.dp)
+                            .clip(CircleShape)
                             .clickable(onClick = onPrev),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.SkipPrevious,
+                            contentDescription = stringResource(R.string.wear_cd_prev),
+                            tint = WearAuraColors.OnSurface,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
                     Button(
                         onClick = onTogglePlayPause,
                         colors = ButtonDefaults.primaryButtonColors(
                             backgroundColor = WearAuraColors.SignalAmber,
                             contentColor = WearAuraColors.OnSignalAmber,
                         ),
-                        modifier = Modifier.size(44.dp),
+                        modifier = Modifier.size(46.dp),
                     ) {
                         Icon(
                             imageVector = if (state.isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
                             contentDescription = stringResource(R.string.wear_cd_play_pause),
                         )
                     }
-                    Icon(
-                        imageVector = Icons.Outlined.SkipNext,
-                        contentDescription = stringResource(R.string.wear_cd_next),
-                        tint = WearAuraColors.OnSurface,
+                    Box(
                         modifier = Modifier
-                            .size(24.dp)
+                            .size(36.dp)
+                            .clip(CircleShape)
                             .clickable(onClick = onNext),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.SkipNext,
+                            contentDescription = stringResource(R.string.wear_cd_next),
+                            tint = WearAuraColors.OnSurface,
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
                 }
 
-                // Quick action triggers: Browse Hub, Queue, Volume/DAC
+                // Quick Navigation Buttons (swipe OR tap!)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(bottom = 8.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.LibraryMusic,
-                        contentDescription = stringResource(R.string.wear_cd_browse),
-                        tint = WearAuraColors.SignalAmber,
+                    Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(WearAuraColors.SurfaceElevated)
+                            .border(1.dp, WearAuraColors.Divider, CircleShape)
                             .clickable(onClick = onOpenBrowse),
-                    )
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.QueueMusic,
-                        contentDescription = stringResource(R.string.wear_nav_queue),
-                        tint = WearAuraColors.OnSurfaceVariant,
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.LibraryMusic,
+                            contentDescription = stringResource(R.string.wear_cd_browse),
+                            tint = WearAuraColors.SignalAmber,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(WearAuraColors.SurfaceElevated)
+                            .border(1.dp, WearAuraColors.Divider, CircleShape)
                             .clickable(onClick = onOpenQueue),
-                    )
-                    Icon(
-                        imageVector = Icons.Outlined.Speaker,
-                        contentDescription = stringResource(R.string.wear_cd_volume),
-                        tint = WearAuraColors.PhosphorMint,
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.QueueMusic,
+                            contentDescription = stringResource(R.string.wear_nav_queue),
+                            tint = WearAuraColors.OnSurface,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(WearAuraColors.SurfaceElevated)
+                            .border(1.dp, WearAuraColors.Divider, CircleShape)
                             .clickable(onClick = onOpenVolume),
-                    )
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Speaker,
+                            contentDescription = stringResource(R.string.wear_cd_volume),
+                            tint = WearAuraColors.PhosphorMint,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
         }
@@ -332,8 +452,8 @@ private fun WearNowPlayingScreen(
 }
 
 @Composable
-private fun WearBrowseHubScreen(
-    onBack: () -> Unit,
+private fun WearBrowseHubPage(
+    onBackToNowPlaying: () -> Unit,
     onSelectCategory: (String, BrowseType) -> Unit,
 ) {
     val listState = rememberScalingLazyListState()
@@ -365,7 +485,19 @@ private fun WearBrowseHubScreen(
                     text = stringResource(R.string.wear_hub_title),
                     style = WearMonoSmall,
                     color = WearAuraColors.SignalAmber,
-                    modifier = Modifier.clickable(onClick = onBack),
+                )
+            }
+            item {
+                Chip(
+                    onClick = onBackToNowPlaying,
+                    label = { Text(stringResource(R.string.wear_nav_now_playing)) },
+                    icon = { Icon(Icons.Outlined.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                    colors = ChipDefaults.chipColors(
+                        backgroundColor = WearAuraColors.SurfaceActive,
+                        contentColor = WearAuraColors.SignalAmber,
+                        iconColor = WearAuraColors.SignalAmber,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
             items(categories) { (label, type, icon) ->
@@ -387,21 +519,25 @@ private fun WearBrowseHubScreen(
 
 @Composable
 private fun WearListPickerScreen(
-    screen: WearScreen.ListPicker,
+    title: String,
+    browseType: BrowseType,
+    parentId: String?,
+    contextType: BrowseType?,
+    contextId: String?,
     syncClient: DataLayerWearSyncClient,
     onBack: () -> Unit,
-    onOpenChild: (WearScreen.ListPicker) -> Unit,
+    onOpenChild: (String, BrowseType, String?, BrowseType?, String?) -> Unit,
     onPlayTriggered: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
-    var items by remember(screen) { mutableStateOf<List<WearBrowseItem>>(emptyList()) }
-    var loaded by remember(screen) { mutableStateOf(false) }
+    var items by remember(browseType, parentId) { mutableStateOf<List<WearBrowseItem>>(emptyList()) }
+    var loaded by remember(browseType, parentId) { mutableStateOf(false) }
 
-    LaunchedEffect(screen) {
+    LaunchedEffect(browseType, parentId) {
         items = syncClient.getLibraryPage(
-            type = screen.browseType,
-            parentId = screen.parentId,
+            type = browseType,
+            parentId = parentId,
             offset = 0,
             limit = 50,
         )
@@ -421,25 +557,38 @@ private fun WearListPickerScreen(
                 .fillMaxSize()
                 .background(WearAuraColors.OledBlack),
         ) {
+            // Clear, large-hit-target Back chip (in addition to native swipe-right-to-dismiss!)
             item {
-                Text(
-                    text = screen.title.uppercase(),
-                    style = WearMonoSmall,
-                    color = WearAuraColors.SignalAmber,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable(onClick = onBack),
+                Chip(
+                    onClick = onBack,
+                    label = {
+                        Text(
+                            text = title.ifBlank { stringResource(R.string.wear_action_back) },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = stringResource(R.string.wear_cd_back),
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    colors = ChipDefaults.chipColors(
+                        backgroundColor = WearAuraColors.SurfaceActive,
+                        contentColor = WearAuraColors.SignalAmber,
+                        iconColor = WearAuraColors.SignalAmber,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
-            if (screen.contextType != null && screen.contextId != null && items.isNotEmpty()) {
+            if (contextType != null && contextId != null && items.isNotEmpty()) {
                 item {
                     Chip(
                         onClick = {
                             scope.launch {
-                                syncClient.playItem(
-                                    type = screen.contextType,
-                                    id = screen.contextId,
-                                )
+                                syncClient.playItem(type = contextType, id = contextId)
                                 onPlayTriggered()
                             }
                         },
@@ -477,37 +626,31 @@ private fun WearListPickerScreen(
                                     syncClient.playItem(
                                         type = item.type,
                                         id = item.id,
-                                        contextType = screen.contextType,
-                                        contextId = screen.contextId,
+                                        contextType = contextType,
+                                        contextId = contextId,
                                     )
                                     onPlayTriggered()
                                 }
                                 item.type == BrowseType.ARTISTS -> onOpenChild(
-                                    WearScreen.ListPicker(
-                                        title = item.title,
-                                        browseType = BrowseType.ALBUMS,
-                                        parentId = item.id,
-                                        contextType = BrowseType.ARTISTS,
-                                        contextId = item.id,
-                                    ),
+                                    item.title,
+                                    BrowseType.ALBUMS,
+                                    item.id,
+                                    BrowseType.ARTISTS,
+                                    item.id,
                                 )
                                 item.type == BrowseType.ALBUMS -> onOpenChild(
-                                    WearScreen.ListPicker(
-                                        title = item.title,
-                                        browseType = BrowseType.SONGS,
-                                        parentId = "album:${item.id}",
-                                        contextType = BrowseType.ALBUMS,
-                                        contextId = item.id,
-                                    ),
+                                    item.title,
+                                    BrowseType.SONGS,
+                                    "album:${item.id}",
+                                    BrowseType.ALBUMS,
+                                    item.id,
                                 )
                                 item.type == BrowseType.PLAYLISTS || item.type == BrowseType.SMART_PLAYLISTS -> onOpenChild(
-                                    WearScreen.ListPicker(
-                                        title = item.title,
-                                        browseType = BrowseType.SONGS,
-                                        parentId = "playlist:${item.id}",
-                                        contextType = item.type,
-                                        contextId = item.id,
-                                    ),
+                                    item.title,
+                                    BrowseType.SONGS,
+                                    "playlist:${item.id}",
+                                    item.type,
+                                    item.id,
                                 )
                             }
                         },
@@ -528,17 +671,19 @@ private fun WearListPickerScreen(
 }
 
 @Composable
-private fun WearVolumeDacScreen(
+private fun WearVolumeDacPage(
     syncClient: DataLayerWearSyncClient,
-    onBack: () -> Unit,
+    onBackToNowPlaying: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val listState = rememberScalingLazyListState()
+    val focusRequester = remember { FocusRequester() }
     var devices by remember { mutableStateOf<List<WearOutputDevice>>(emptyList()) }
     var visualLevel by remember { mutableFloatStateOf(0.6f) }
 
     LaunchedEffect(Unit) {
         devices = syncClient.getOutputDevices()
+        runCatching { focusRequester.requestFocus() }
     }
 
     Scaffold(
@@ -549,9 +694,21 @@ private fun WearVolumeDacScreen(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(WearAuraColors.OledBlack),
+                .background(WearAuraColors.OledBlack)
+                .onRotaryScrollEvent { event ->
+                    val delta = event.verticalScrollPixels
+                    if (delta > 0f) {
+                        visualLevel = (visualLevel + 0.05f).coerceAtMost(1f)
+                        scope.launch { syncClient.sendTransport(TransportAction.VOLUME_UP) }
+                    } else if (delta < 0f) {
+                        visualLevel = (visualLevel - 0.05f).coerceAtLeast(0f)
+                        scope.launch { syncClient.sendTransport(TransportAction.VOLUME_DOWN) }
+                    }
+                    true
+                }
+                .focusRequester(focusRequester)
+                .focusable(),
         ) {
-            // Curved volume arc
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
@@ -585,7 +742,6 @@ private fun WearVolumeDacScreen(
                         text = stringResource(R.string.wear_volume_title),
                         style = WearMonoSmall,
                         color = WearAuraColors.SignalAmber,
-                        modifier = Modifier.clickable(onClick = onBack),
                     )
                 }
                 item {
@@ -655,6 +811,25 @@ private fun WearVolumeDacScreen(
                                 ),
                         )
                     }
+                }
+                item {
+                    Chip(
+                        onClick = onBackToNowPlaying,
+                        label = { Text(stringResource(R.string.wear_nav_now_playing)) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                                contentDescription = stringResource(R.string.wear_cd_back),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        colors = ChipDefaults.chipColors(
+                            backgroundColor = WearAuraColors.SurfaceActive,
+                            contentColor = WearAuraColors.SignalAmber,
+                            iconColor = WearAuraColors.SignalAmber,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }

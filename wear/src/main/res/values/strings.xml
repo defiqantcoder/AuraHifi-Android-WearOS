@@ -16,10 +16,12 @@
     <string name="wear_nav_volume_dac">Output &amp; Vol</string>
 
     <string name="wear_now_playing_idle_title">No Active Track</string>
-    <string name="wear_now_playing_idle_subtitle">Browse phone library</string>
+    <string name="wear_now_playing_idle_subtitle">Swipe left for library</string>
     <string name="wear_badge_standby">PCM · STANDBY</string>
     <string name="wear_action_play_all">PLAY ALL</string>
-    <string name="wear_action_back">BACK</string>
+    <string name="wear_action_back">Back</string>
+    <string name="wear_action_library">Library</string>
+    <string name="wear_action_output">Output</string>
     <string name="wear_empty_list">No items synced</string>
     <string name="wear_loading">Loading…</string>
     <string name="wear_volume_title">VOLUME &amp; DAC</string>
@@ -28,10 +30,12 @@
     <string name="wear_outputs_empty">Connect phone for outputs</string>
     <string name="wear_device_active">ACTIVE</string>
     <string name="wear_tile_label">AuraHiFi Quick Control</string>
+    <string name="wear_auto_launch_notif_text">Tap to open AuraHiFi watch controls</string>
 
     <string name="wear_cd_prev">Previous track</string>
     <string name="wear_cd_play_pause">Play or pause</string>
     <string name="wear_cd_next">Next track</string>
     <string name="wear_cd_browse">Open library browse hub</string>
     <string name="wear_cd_volume">Volume and DAC overlay</string>
+    <string name="wear_cd_back">Go back</string>
 </resources>

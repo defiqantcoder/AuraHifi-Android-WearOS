@@ -45,6 +45,9 @@ fun SettingsScreen(
     onCrossfadeChange: (Int) -> Unit,
     onPlaybackSpeedChange: (Float) -> Unit,
     onClearGeminiKey: () -> Unit,
+    autoLaunchWear: Boolean,
+    onToggleAutoLaunchWear: (Boolean) -> Unit,
+    onLaunchWearNow: () -> Unit,
     onOpenWrapped: () -> Unit,
     onSeedSampleHistory: () -> Unit,
     onClearPlayHistory: () -> Unit,
@@ -175,6 +178,42 @@ fun SettingsScreen(
                     valueRange = 0.5f..2.0f,
                     colors = SliderDefaults.colors(thumbColor = colors.signalAmber, activeTrackColor = colors.signalAmber),
                 )
+            }
+        }
+
+        // Wear OS Companion Controls
+        item {
+            SettingsCard(title = stringResource(R.string.settings_wear_heading)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_wear_auto_launch_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_wear_auto_launch_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = autoLaunchWear,
+                        onCheckedChange = onToggleAutoLaunchWear,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onControlActive,
+                            checkedTrackColor = colors.phosphorMint,
+                        ),
+                    )
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                TextButton(onClick = onLaunchWearNow) {
+                    Text(stringResource(R.string.settings_wear_launch_now), color = colors.signalAmber)
+                }
             }
         }
 

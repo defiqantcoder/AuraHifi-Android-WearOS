@@ -3,6 +3,7 @@ package com.vibeplay.app
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -84,6 +85,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    override fun onStart() {
+        super.onStart()
+        if (com.vibeplay.app.service.PhoneWearSyncService.isAutoLaunchEnabled(applicationContext)) {
+            com.vibeplay.app.service.PhoneWearSyncService.launchWearCompanion(applicationContext)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -144,6 +152,22 @@ private fun TactileInstrumentShell(
 
     var hasGeminiKey by remember { mutableStateOf(appGraph.secretStore.hasGeminiApiKey()) }
     var geminiOptIn by remember { mutableStateOf(appGraph.secretStore.isGeminiOptInEnabled()) }
+    var autoLaunchWear by remember {
+        mutableStateOf(com.vibeplay.app.service.PhoneWearSyncService.isAutoLaunchEnabled(context))
+    }
+
+    // Intuitive Android Back button / edge-swipe navigation
+    BackHandler(enabled = showNowPlaying || showWrapped || showSearchBar || selectedNav != 0) {
+        when {
+            showNowPlaying -> showNowPlaying = false
+            showWrapped -> showWrapped = false
+            showSearchBar -> {
+                showSearchBar = false
+                searchQuery = ""
+            }
+            selectedNav != 0 -> selectedNav = 0
+        }
+    }
 
     val devices by appGraph.dacMonitor.devices.collectAsStateWithLifecycle()
     val activeDevice by appGraph.dacMonitor.activeDevice.collectAsStateWithLifecycle()
@@ -645,6 +669,14 @@ private fun TactileInstrumentShell(
                     appGraph.secretStore.setGeminiOptInEnabled(false)
                     hasGeminiKey = false
                     geminiOptIn = false
+                },
+                autoLaunchWear = autoLaunchWear,
+                onToggleAutoLaunchWear = { enabled ->
+                    autoLaunchWear = enabled
+                    com.vibeplay.app.service.PhoneWearSyncService.setAutoLaunchEnabled(context, enabled)
+                },
+                onLaunchWearNow = {
+                    com.vibeplay.app.service.PhoneWearSyncService.launchWearCompanion(context)
                 },
                 onOpenWrapped = { showWrapped = true },
                 onSeedSampleHistory = {
