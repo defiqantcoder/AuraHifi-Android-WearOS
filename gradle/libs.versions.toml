@@ -16,7 +16,7 @@ documentfile = "1.0.1"
 
 wearCompose = "1.4.0"
 horologist = "0.6.20"
-playServicesWearable = "19.0.0"
+playServicesWearable = "20.0.1"
 
 junit = "4.13.2"
 
