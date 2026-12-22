@@ -1,0 +1,73 @@
+version: 2
+
+updates:
+  # GitHub Actions workflows (.github/workflows/ci.yml)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Chicago"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  # Gradle & Version Catalog (gradle/libs.versions.toml, :app, :wear, :core:*)
+  - package-ecosystem: "gradle"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Chicago"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps"
+    groups:
+      androidx-compose:
+        patterns:
+          - "androidx.compose.*"
+      androidx-wear:
+        patterns:
+          - "androidx.wear.*"
+          - "com.google.android.horologist*"
+      androidx-media3:
+        patterns:
+          - "androidx.media3.*"
+      androidx-room:
+        patterns:
+          - "androidx.room.*"
+      kotlin-stack:
+        patterns:
+          - "org.jetbrains.kotlin*"
+          - "org.jetbrains.kotlinx*"
+          - "com.google.devtools.ksp*"
+
+  # Rust native UAC2 USB DAC transport crate
+  - package-ecosystem: "cargo"
+    directory: "/native/uac2-transport"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Chicago"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(uac2)"
+
+  # Rust native spatial DSP add-on crate
+  - package-ecosystem: "cargo"
+    directory: "/native/spatial-addon"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "America/Chicago"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(spatial)"
