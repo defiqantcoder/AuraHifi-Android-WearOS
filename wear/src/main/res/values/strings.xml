@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="wear_app_name">AuraHiFi</string>
+    <string name="wear_hub_title">LIBRARY</string>
+    <string name="wear_status_standby">STANDBY</string>
+    <string name="wear_status_synced">SYNCED</string>
+
+    <string name="wear_nav_now_playing">Now Playing</string>
+    <string name="wear_nav_playlists">Playlists</string>
+    <string name="wear_nav_smart_playlists">Smart Playlists</string>
+    <string name="wear_nav_artists">Artists</string>
+    <string name="wear_nav_albums">Albums</string>
+    <string name="wear_nav_favorites">Favorites</string>
+    <string name="wear_nav_all_songs">All Songs</string>
+    <string name="wear_nav_queue">Queue</string>
+    <string name="wear_nav_volume_dac">Output &amp; Vol</string>
+
+    <string name="wear_now_playing_idle_title">No Active Track</string>
+    <string name="wear_now_playing_idle_subtitle">Browse phone library</string>
+    <string name="wear_badge_standby">PCM · STANDBY</string>
+    <string name="wear_action_play_all">PLAY ALL</string>
+    <string name="wear_action_back">BACK</string>
+    <string name="wear_empty_list">No items synced</string>
+    <string name="wear_loading">Loading…</string>
+    <string name="wear_volume_title">VOLUME &amp; DAC</string>
+    <string name="wear_volume_down">-</string>
+    <string name="wear_volume_up">+</string>
+    <string name="wear_outputs_empty">Connect phone for outputs</string>
+    <string name="wear_device_active">ACTIVE</string>
+    <string name="wear_tile_label">AuraHiFi Quick Control</string>
+
+    <string name="wear_cd_prev">Previous track</string>
+    <string name="wear_cd_play_pause">Play or pause</string>
+    <string name="wear_cd_next">Next track</string>
+    <string name="wear_cd_browse">Open library browse hub</string>
+    <string name="wear_cd_volume">Volume and DAC overlay</string>
+</resources>

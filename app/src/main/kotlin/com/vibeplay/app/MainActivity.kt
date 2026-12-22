@@ -1,0 +1,780 @@
+package com.vibeplay.app
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
+import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.LibraryMusic
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.vibeplay.app.data.AddonRegistry
+import com.vibeplay.app.data.LrcLine
+import com.vibeplay.app.data.LrcLyricsParser
+import com.vibeplay.app.data.WrappedShareCardRenderer
+import com.vibeplay.app.ui.AddOnsScreen
+import com.vibeplay.app.ui.LibraryHubScreen
+import com.vibeplay.app.ui.NowPlayingScreen
+import com.vibeplay.app.ui.SettingsScreen
+import com.vibeplay.app.ui.SignalPathSheet
+import com.vibeplay.app.ui.SmartPlaylistsScreen
+import com.vibeplay.app.ui.WrappedScreen
+import com.vibeplay.core.database.WrappedReport
+import com.vibeplay.core.database.WrappedTimeframe
+import com.vibeplay.app.ui.theme.AuraHiFiTheme
+import com.vibeplay.app.ui.theme.AuraThemeVariant
+import com.vibeplay.app.ui.theme.LocalAuraColors
+import com.vibeplay.app.ui.theme.LocalAuraMono
+import com.vibeplay.core.audio.OutputTransportMode
+import com.vibeplay.core.audio.OutputType
+import com.vibeplay.core.audio.ReplayGainMode
+import com.vibeplay.core.database.entity.PlaylistEntity
+import com.vibeplay.core.model.RepeatMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val appGraph = VibePlayAppGraph.getInstance(applicationContext)
+        setContent {
+            var themeVariant by rememberSaveable { mutableStateOf(AuraThemeVariant.TACTILE_CARBON) }
+            AuraHiFiTheme(variant = themeVariant) {
+                TactileInstrumentShell(
+                    appGraph = appGraph,
+                    themeVariant = themeVariant,
+                    onSelectTheme = { themeVariant = it },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TactileInstrumentShell(
+    appGraph: VibePlayAppGraph,
+    themeVariant: AuraThemeVariant,
+    onSelectTheme: (AuraThemeVariant) -> Unit,
+) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val colors = LocalAuraColors.current
+    val mono = LocalAuraMono.current
+
+    var selectedNav by rememberSaveable { mutableIntStateOf(0) }
+    var showSearchBar by rememberSaveable { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showSignalPathSheet by remember { mutableStateOf(false) }
+    var showNowPlaying by remember { mutableStateOf(false) }
+    var showWrapped by remember { mutableStateOf(false) }
+    var wrappedTimeframe by remember { mutableStateOf(WrappedTimeframe.LAST_30_DAYS) }
+    var wrappedCustomStart by remember { mutableStateOf<Long?>(null) }
+    var wrappedCustomEnd by remember { mutableStateOf<Long?>(null) }
+    var wrappedReport by remember {
+        mutableStateOf(WrappedReport(WrappedTimeframe.LAST_30_DAYS, 0L, 0L))
+    }
+
+    LaunchedEffect(showWrapped, wrappedTimeframe, wrappedCustomStart, wrappedCustomEnd) {
+        if (showWrapped) {
+            wrappedReport = withContext(Dispatchers.IO) {
+                appGraph.wrappedRepository.generateReport(
+                    timeframe = wrappedTimeframe,
+                    customStartMs = wrappedCustomStart,
+                    customEndMs = wrappedCustomEnd,
+                )
+            }
+        }
+    }
+
+    var exclusiveModeEnabled by rememberSaveable { mutableStateOf(true) }
+    var replayGainMode by remember { mutableStateOf(ReplayGainMode.OFF) }
+    var crossfadeSeconds by rememberSaveable { mutableIntStateOf(0) }
+    var playbackSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
+
+    var hasGeminiKey by remember { mutableStateOf(appGraph.secretStore.hasGeminiApiKey()) }
+    var geminiOptIn by remember { mutableStateOf(appGraph.secretStore.isGeminiOptInEnabled()) }
+
+    val devices by appGraph.dacMonitor.devices.collectAsStateWithLifecycle()
+    val activeDevice by appGraph.dacMonitor.activeDevice.collectAsStateWithLifecycle()
+    val signalPath by appGraph.audioEngine.signalPath.collectAsStateWithLifecycle()
+    val isPlaying by appGraph.audioEngine.isPlaying.collectAsStateWithLifecycle()
+    val positionMs by appGraph.audioEngine.positionMs.collectAsStateWithLifecycle()
+    val durationMs by appGraph.audioEngine.durationMs.collectAsStateWithLifecycle()
+    val scanProgress by appGraph.safLibraryScanner.progress.collectAsStateWithLifecycle()
+    val queueState by appGraph.queueManager.state.collectAsStateWithLifecycle()
+    val sleepTimerState by appGraph.sleepTimerController.state.collectAsStateWithLifecycle()
+    val spatialState by appGraph.audioEngine.spatialDspAddon.state.collectAsStateWithLifecycle()
+    val addonManifests by appGraph.addonRegistry.manifests.collectAsStateWithLifecycle()
+
+    val libraryDao = appGraph.database.libraryDao()
+    val tracks by libraryDao.observeAllTracks().collectAsStateWithLifecycle(initialValue = emptyList())
+    val albums by libraryDao.observeAlbums().collectAsStateWithLifecycle(initialValue = emptyList())
+    val artists by libraryDao.observeArtists().collectAsStateWithLifecycle(initialValue = emptyList())
+    val folders by libraryDao.observeFolders().collectAsStateWithLifecycle(initialValue = emptyList())
+    val playlists by appGraph.database.playlistDao().observePlaylists().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val tracksById = remember(tracks) { tracks.associateBy { it.id } }
+    val artistsById = remember(artists) { artists.associateBy { it.id } }
+    val albumsById = remember(albums) { albums.associateBy { it.id } }
+    val currentTrack = queueState.currentTrackId?.let { tracksById[it] }
+    val queueTracks = queueState.trackIds.mapNotNull { tracksById[it] }
+
+    var cachedLyricsLines by remember { mutableStateOf<List<LrcLine>>(emptyList()) }
+    LaunchedEffect(currentTrack?.id) {
+        val id = currentTrack?.id
+        cachedLyricsLines = if (id == null) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.IO) {
+                val cached = libraryDao.getLyricsCache(id)
+                if (cached != null) LrcLyricsParser.parse(cached.linesJson) else emptyList()
+            }
+        }
+    }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri ->
+        if (treeUri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    treeUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            coroutineScope.launch {
+                appGraph.safLibraryScanner.scanTreeUri(treeUri)
+            }
+        }
+    }
+
+    val dacPillText = when (val dev = activeDevice) {
+        null -> stringResource(R.string.dac_status_standby)
+        else -> when {
+            dev.type == OutputType.USB_DAC && !dev.isUsbPermissionGranted ->
+                stringResource(R.string.dac_status_permission_needed_format, dev.name)
+            dev.type == OutputType.USB_DAC ->
+                stringResource(R.string.dac_status_connected_format, dev.name)
+            else -> stringResource(R.string.dac_status_output_format, dev.name)
+        }
+    }
+
+    val dacPillDotColor = when {
+        activeDevice?.type == OutputType.USB_DAC && activeDevice?.isUsbPermissionGranted == true ->
+            colors.phosphorMint
+        activeDevice?.type == OutputType.USB_DAC -> colors.signalAmber
+        else -> colors.onSurfaceVariant
+    }
+
+    val libraryStatusText = when {
+        scanProgress.isScanning -> stringResource(
+            R.string.status_scanning_progress,
+            scanProgress.tracksIndexed,
+            scanProgress.filesScanned,
+        )
+        tracks.isNotEmpty() -> stringResource(R.string.status_library_track_count, tracks.size)
+        else -> stringResource(R.string.status_library_empty)
+    }
+
+    val transportStatusText = when (signalPath?.transportMode) {
+        OutputTransportMode.DIRECT_USB_BIT_PERFECT ->
+            stringResource(R.string.status_transport_direct_usb)
+        OutputTransportMode.ANDROID14_BIT_PERFECT ->
+            stringResource(R.string.status_transport_android14)
+        OutputTransportMode.DSP_PROCESSED ->
+            stringResource(R.string.status_transport_dsp)
+        OutputTransportMode.RESAMPLED ->
+            stringResource(R.string.status_transport_resampled)
+        OutputTransportMode.FALLBACK_AAUDIO ->
+            stringResource(R.string.status_transport_aaudio)
+        null -> stringResource(R.string.status_bit_perfect_ready)
+    }
+
+    val cycleTheme = {
+        val next = when (themeVariant) {
+            AuraThemeVariant.TACTILE_CARBON -> AuraThemeVariant.TACTILE_OLED
+            AuraThemeVariant.TACTILE_OLED -> AuraThemeVariant.TACTILE_DAYLIGHT
+            AuraThemeVariant.TACTILE_DAYLIGHT -> AuraThemeVariant.TACTILE_CARBON
+        }
+        onSelectTheme(next)
+    }
+
+    Scaffold(
+        containerColor = colors.surfaceCanvas,
+        topBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceCanvas)
+                    .statusBarsPadding(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.brand_wordmark),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = colors.onSurface,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = colors.surfaceElevated,
+                            border = BorderStroke(1.dp, colors.divider),
+                            modifier = Modifier.clickable { showSignalPathSheet = true },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(dacPillDotColor),
+                                )
+                                Text(
+                                    text = dacPillText,
+                                    style = mono.monoSm,
+                                    color = colors.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.surfaceElevated)
+                                .border(1.dp, colors.divider, RoundedCornerShape(4.dp))
+                                .clickable { showWrapped = true },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.BarChart,
+                                contentDescription = stringResource(R.string.cd_open_wrapped),
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.surfaceElevated)
+                                .border(1.dp, colors.divider, RoundedCornerShape(4.dp))
+                                .clickable(onClick = cycleTheme),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Contrast,
+                                contentDescription = stringResource(R.string.cd_theme_toggle),
+                                tint = colors.onSurface,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(if (showSearchBar) colors.surfaceActive else colors.surfaceElevated)
+                                .border(1.dp, colors.divider, RoundedCornerShape(4.dp))
+                                .clickable {
+                                    selectedNav = 0
+                                    showSearchBar = !showSearchBar
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = stringResource(R.string.cd_search_library),
+                                tint = if (showSearchBar) colors.signalAmber else colors.onSurface,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(colors.surfaceRecessed)
+                        .clickable { showSignalPathSheet = true }
+                        .padding(horizontal = 16.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = libraryStatusText,
+                        style = mono.monoSm,
+                        color = colors.onSurfaceVariant,
+                    )
+                    Text(
+                        text = transportStatusText,
+                        style = mono.monoSm,
+                        color = if (signalPath?.isBitPerfect == true || signalPath == null) {
+                            colors.phosphorMint
+                        } else {
+                            colors.signalAmber
+                        },
+                    )
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            }
+        },
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.surfaceRecessed)
+                    .navigationBarsPadding(),
+            ) {
+                // Docked Mini-Player bar when a track is loaded
+                if (currentTrack != null) {
+                    HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surfaceElevated)
+                            .clickable { showNowPlaying = true }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = currentTrack.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = artistsById[currentTrack.artistId]?.name.orEmpty(),
+                                style = mono.monoSm,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .background(colors.signalAmber)
+                                .clickable {
+                                    if (isPlaying) appGraph.audioEngine.pause()
+                                    else appGraph.audioEngine.play()
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayArrow,
+                                contentDescription = stringResource(R.string.cd_play_pause),
+                                tint = colors.onControlActive,
+                            )
+                        }
+                    }
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val navItems = listOf(
+                        Icons.Outlined.LibraryMusic to R.string.nav_library,
+                        Icons.AutoMirrored.Outlined.PlaylistPlay to R.string.nav_smart_playlists,
+                        Icons.Outlined.Extension to R.string.nav_addons,
+                        Icons.Outlined.Settings to R.string.nav_settings,
+                    )
+                    navItems.forEachIndexed { idx, (icon, labelRes) ->
+                        val active = idx == selectedNav
+                        val tint = if (active) colors.signalAmber else colors.onSurfaceVariant
+                        Column(
+                            modifier = Modifier
+                                .clickable { selectedNav = idx }
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = stringResource(labelRes),
+                                tint = tint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tint,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        val contentModifier = Modifier
+            .fillMaxSize()
+            .padding(innerPadding)
+
+        when (selectedNav) {
+            0 -> LibraryHubScreen(
+                tracks = tracks,
+                albums = albums,
+                artists = artists,
+                folders = folders,
+                playlists = playlists,
+                currentTrackId = queueState.currentTrackId,
+                activeDevice = activeDevice,
+                isScanning = scanProgress.isScanning,
+                searchQuery = searchQuery,
+                showSearchBar = showSearchBar,
+                onSearchQueryChange = { searchQuery = it },
+                onAddMusicFolder = { folderPickerLauncher.launch(null) },
+                onPlayTracks = { list, idx ->
+                    val ids = list.map { it.id }
+                    coroutineScope.launch {
+                        appGraph.playTrackById(
+                            trackId = ids[idx],
+                            queueTrackIds = ids,
+                            startIndex = idx,
+                            autoPlay = true,
+                        )
+                        showNowPlaying = true
+                    }
+                },
+                onToggleFavorite = { track ->
+                    coroutineScope.launch(Dispatchers.IO) {
+                        libraryDao.setFavorite(track.id, !track.isFavorite)
+                    }
+                },
+                onPlayPlaylist = { playlist: PlaylistEntity ->
+                    coroutineScope.launch {
+                        val ids = withContext(Dispatchers.IO) {
+                            appGraph.database.playlistDao().getPlaylistTracksOnce(playlist.id).map { it.id }
+                        }
+                        if (ids.isNotEmpty()) {
+                            appGraph.playTrackById(ids.first(), ids, 0, autoPlay = true)
+                            showNowPlaying = true
+                        }
+                    }
+                },
+                modifier = contentModifier,
+            )
+
+            1 -> SmartPlaylistsScreen(
+                allTracks = tracks,
+                hasGeminiKey = hasGeminiKey,
+                geminiOptIn = geminiOptIn,
+                onParseNaturalLanguage = { appGraph.smartPlaylistEngine.parseNaturalLanguage(it) },
+                onExecuteQuery = { q ->
+                    appGraph.smartPlaylistEngine.execute(q)
+                },
+                onPlayTrackIds = { ids ->
+                    if (ids.isNotEmpty()) {
+                        coroutineScope.launch {
+                            appGraph.playTrackById(ids.first(), ids, 0, autoPlay = true)
+                            showNowPlaying = true
+                        }
+                    }
+                },
+                onSaveSmartPlaylist = { name, query, nl ->
+                    coroutineScope.launch(Dispatchers.IO) {
+                        val nowMs = System.currentTimeMillis()
+                        val playlistId = "smart_$nowMs"
+                        val matched = appGraph.smartPlaylistEngine.execute(query)
+                        appGraph.database.playlistDao().upsertPlaylist(
+                            PlaylistEntity(
+                                id = playlistId,
+                                name = name,
+                                isSmart = true,
+                                ruleJson = query.toString(),
+                                naturalQuery = nl,
+                                updatedAtMs = nowMs,
+                            ),
+                        )
+                        if (matched.isNotEmpty()) {
+                            val entries = matched.mapIndexed { idx, tid ->
+                                com.vibeplay.core.database.entity.PlaylistEntryEntity(
+                                    playlistId = playlistId,
+                                    trackId = tid,
+                                    position = idx,
+                                )
+                            }
+                            runCatching { appGraph.database.playlistDao().insertPlaylistEntries(entries) }
+                        }
+                    }
+                },
+                onSaveGeminiConfig = { apiKey, optIn ->
+                    if (apiKey.isNotBlank()) {
+                        appGraph.secretStore.saveGeminiApiKey(apiKey)
+                    }
+                    appGraph.secretStore.setGeminiOptInEnabled(optIn)
+                    hasGeminiKey = appGraph.secretStore.hasGeminiApiKey()
+                    geminiOptIn = appGraph.secretStore.isGeminiOptInEnabled()
+                },
+                onClearGeminiKey = {
+                    appGraph.secretStore.clearGeminiApiKey()
+                    appGraph.secretStore.setGeminiOptInEnabled(false)
+                    hasGeminiKey = false
+                    geminiOptIn = false
+                },
+                modifier = contentModifier,
+            )
+
+            2 -> AddOnsScreen(
+                manifests = addonManifests,
+                spatialState = spatialState,
+                onToggleAddon = { manifest, enabled ->
+                    appGraph.addonRegistry.setEnabled(manifest.id, enabled)
+                    when (manifest.id) {
+                        AddonRegistry.ID_SPATIAL -> if (!enabled) {
+                            appGraph.audioEngine.spatialDspAddon.setBs2b(false)
+                            appGraph.audioEngine.spatialDspAddon.setSofaHrtf(false)
+                        }
+                        AddonRegistry.ID_PEQ, AddonRegistry.ID_AUTOEQ -> if (!enabled) {
+                            appGraph.audioEngine.spatialDspAddon.setPeq(false)
+                        }
+                    }
+                },
+                onSetBs2b = { enabled, preset ->
+                    appGraph.audioEngine.spatialDspAddon.setBs2b(enabled, preset)
+                },
+                onSetSofaHrtf = { enabled, r, az, el ->
+                    appGraph.audioEngine.spatialDspAddon.setSofaHrtf(enabled, r, az, el)
+                },
+                onSetPeq = { enabled, preamp, bands ->
+                    appGraph.audioEngine.spatialDspAddon.setPeq(enabled, preamp, bands)
+                },
+                onApplyAutoEq = { profile ->
+                    appGraph.audioEngine.spatialDspAddon.applyBuiltinAutoEq(profile)
+                },
+                modifier = contentModifier,
+            )
+
+            3 -> SettingsScreen(
+                themeVariant = themeVariant,
+                exclusiveModeEnabled = exclusiveModeEnabled,
+                replayGainMode = replayGainMode,
+                crossfadeSeconds = crossfadeSeconds,
+                playbackSpeed = playbackSpeed,
+                hasGeminiKey = hasGeminiKey,
+                onSelectTheme = onSelectTheme,
+                onToggleExclusiveMode = { enabled ->
+                    exclusiveModeEnabled = enabled
+                    coroutineScope.launch { appGraph.audioEngine.setExclusiveMode(enabled) }
+                },
+                onSelectReplayGain = { mode ->
+                    replayGainMode = mode
+                    appGraph.audioEngine.setReplayGainMode(mode)
+                },
+                onCrossfadeChange = { sec ->
+                    crossfadeSeconds = sec
+                    appGraph.audioEngine.setCrossfadeSeconds(sec)
+                },
+                onPlaybackSpeedChange = { spd ->
+                    playbackSpeed = spd
+                    appGraph.audioEngine.setPlaybackSpeed(spd)
+                },
+                onClearGeminiKey = {
+                    appGraph.secretStore.clearGeminiApiKey()
+                    appGraph.secretStore.setGeminiOptInEnabled(false)
+                    hasGeminiKey = false
+                    geminiOptIn = false
+                },
+                onOpenWrapped = { showWrapped = true },
+                onSeedSampleHistory = {
+                    coroutineScope.launch(Dispatchers.IO) {
+                        appGraph.wrappedRepository.seedSampleHistoryForExistingTracks()
+                        if (showWrapped) {
+                            wrappedReport = appGraph.wrappedRepository.generateReport(
+                                wrappedTimeframe,
+                                wrappedCustomStart,
+                                wrappedCustomEnd,
+                            )
+                        }
+                    }
+                },
+                onClearPlayHistory = {
+                    coroutineScope.launch(Dispatchers.IO) {
+                        appGraph.wrappedRepository.clearAllHistory()
+                        wrappedReport = WrappedReport(wrappedTimeframe, 0L, 0L)
+                    }
+                },
+                modifier = contentModifier,
+            )
+        }
+    }
+
+    if (showNowPlaying) {
+        NowPlayingScreen(
+            track = currentTrack,
+            artistName = currentTrack?.let { artistsById[it.artistId]?.name }.orEmpty(),
+            albumTitle = currentTrack?.let { albumsById[it.albumId]?.title }.orEmpty(),
+            isPlaying = isPlaying,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            signalPath = signalPath,
+            shuffleEnabled = queueState.shuffleEnabled,
+            repeatMode = queueState.repeatMode,
+            queueTracks = queueTracks,
+            currentQueueIndex = queueState.currentIndex,
+            sleepTimerPreset = sleepTimerState.preset,
+            lyricsLines = cachedLyricsLines,
+            onClose = { showNowPlaying = false },
+            onTogglePlayPause = {
+                if (isPlaying) appGraph.audioEngine.pause() else appGraph.audioEngine.play()
+            },
+            onPrevious = { coroutineScope.launch { appGraph.playPreviousInQueue() } },
+            onNext = { coroutineScope.launch { appGraph.playNextInQueue() } },
+            onSeek = { appGraph.audioEngine.seekTo(it) },
+            onToggleShuffle = {
+                coroutineScope.launch {
+                    val enabled = appGraph.queueManager.toggleShuffle()
+                    appGraph.audioEngine.setShuffleEnabled(enabled)
+                }
+            },
+            onCycleRepeat = {
+                coroutineScope.launch {
+                    val next = appGraph.queueManager.cycleRepeatMode()
+                    appGraph.audioEngine.setRepeatMode(next)
+                }
+            },
+            onToggleFavorite = { track ->
+                coroutineScope.launch(Dispatchers.IO) {
+                    libraryDao.setFavorite(track.id, !track.isFavorite)
+                }
+            },
+            onOpenSignalPath = { showSignalPathSheet = true },
+            onSelectQueueIndex = { idx ->
+                val targetId = queueState.trackIds.getOrNull(idx) ?: return@NowPlayingScreen
+                coroutineScope.launch {
+                    appGraph.playTrackById(targetId, queueState.trackIds, idx, autoPlay = true)
+                }
+            },
+            onClearQueue = {
+                coroutineScope.launch { appGraph.queueManager.clearQueue() }
+            },
+            onSelectSleepTimer = { appGraph.sleepTimerController.selectPreset(it) },
+        )
+    }
+
+    if (showSignalPathSheet) {
+        SignalPathSheet(
+            signalPath = signalPath,
+            devices = devices,
+            activeDevice = activeDevice,
+            exclusiveModeEnabled = exclusiveModeEnabled,
+            onToggleExclusiveMode = { enabled ->
+                exclusiveModeEnabled = enabled
+                coroutineScope.launch { appGraph.audioEngine.setExclusiveMode(enabled) }
+            },
+            onSelectDevice = { id ->
+                coroutineScope.launch { appGraph.audioEngine.setOutputDevice(id) }
+            },
+            onRequestUsbPermission = { id ->
+                appGraph.dacMonitor.requestUsbPermission(id)
+            },
+            onDismiss = { showSignalPathSheet = false },
+        )
+    }
+
+    if (showWrapped) {
+        val wrappedTitle = stringResource(R.string.wrapped_title)
+        val shareChooser = stringResource(R.string.wrapped_share_chooser)
+        WrappedScreen(
+            report = wrappedReport,
+            selectedTimeframe = wrappedTimeframe,
+            onSelectTimeframe = { tf, start, end ->
+                wrappedTimeframe = tf
+                wrappedCustomStart = start
+                wrappedCustomEnd = end
+            },
+            onPlayTrackId = { trackId ->
+                coroutineScope.launch {
+                    appGraph.playTrackById(trackId, listOf(trackId), 0, autoPlay = true)
+                    showWrapped = false
+                    showNowPlaying = true
+                }
+            },
+            onSaveTopTracksPlaylist = { name ->
+                coroutineScope.launch(Dispatchers.IO) {
+                    appGraph.wrappedRepository.saveTopTracksAsPlaylist(wrappedReport, name)
+                }
+            },
+            onShareCard = {
+                WrappedShareCardRenderer.renderAndShare(
+                    context = context,
+                    report = wrappedReport,
+                    title = wrappedTitle,
+                    shareChooserTitle = shareChooser,
+                )
+            },
+            onClose = { showWrapped = false },
+        )
+    }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "vibeplay_spatial_addon"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust modular spatial audio (SOFA HRTF, BS2B crossfeed) and 10-band Parametric EQ / AutoEQ DSP add-on for VibePlay Android"
+
+[lib]
+name = "vibeplay_spatial_addon"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
