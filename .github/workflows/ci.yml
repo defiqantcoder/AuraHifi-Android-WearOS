@@ -89,6 +89,8 @@ jobs:
     name: Gradle Unit Tests & Debug APKs
     runs-on: ubuntu-latest
     needs: rust-native
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -117,7 +119,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Run JVM unit tests & assemble debug APKs
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        run: ./gradlew testDebugUnitTest :app:assembleDebug :wear:assembleDebug --no-daemon
 
       - name: Upload Debug APKs
         uses: actions/upload-artifact@v7
@@ -127,3 +129,41 @@ jobs:
             app/build/outputs/apk/debug/app-debug.apk
             wear/build/outputs/apk/debug/wear-debug.apk
           retention-days: 14
+
+      - name: Publish nightly debug pre-release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: nightly-debug
+          name: Nightly Debug Builds
+          prerelease: true
+          make_latest: false
+          files: |
+            app/build/outputs/apk/debug/*.apk
+            wear/build/outputs/apk/debug/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate phone APK QR code
+        if: github.event_name != 'pull_request'
+        uses: snow-actions/qrcode@v2.0.0
+        with:
+          text: https://github.com/${{ github.repository }}/releases/download/nightly-debug/app-debug.apk
+          path: aurahifi-phone-qr.png
+
+      - name: Generate Wear OS APK QR code
+        if: github.event_name != 'pull_request'
+        uses: snow-actions/qrcode@v2.0.0
+        with:
+          text: https://github.com/${{ github.repository }}/releases/download/nightly-debug/wear-debug.apk
+          path: aurahifi-wear-qr.png
+
+      - name: Upload QR code artifacts
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aurahifi-qr-codes
+          path: |
+            aurahifi-phone-qr.png
+            aurahifi-wear-qr.png
+          retention-days: 7
