@@ -3,6 +3,7 @@ package com.vibeplay.app.data
 import android.content.Context
 import com.vibeplay.core.model.SmartPlaylistQuery
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -87,9 +88,9 @@ sealed interface LocalAiParseResult {
  */
 object LocalAiSmartPlaylistClient {
 
-    private const val CONNECT_TIMEOUT_MS = 4_000
-    private const val READ_TIMEOUT_MS = 12_000
-    private const val TEST_TIMEOUT_MS = 5_000
+    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val READ_TIMEOUT_MS = 60_000
+    private const val TEST_TIMEOUT_MS = 15_000
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -128,6 +129,21 @@ Return ONLY the JSON object with no explanation.
         }
     }
 
+    /**
+     * Allows `https://` for any valid host, and restricts cleartext `http://` strictly to
+     * loopback (`127.0.0.1` or `localhost`) so prompts never traverse a LAN or WAN in cleartext.
+     */
+    internal fun isBaseUrlAllowed(urlStr: String): Boolean {
+        val uri = runCatching { URI(urlStr.trim()) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.trim()?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return false
+        return when (scheme) {
+            "https" -> true
+            "http" -> host == "127.0.0.1" || host == "localhost"
+            else -> false
+        }
+    }
+
     internal fun resolveModelsUrl(rawBaseUrl: String): String {
         val trimmed = rawBaseUrl.trim().trimEnd('/')
         if (trimmed.isEmpty()) return "${LocalAiConfig.DEFAULT_BASE_URL}/v1/models"
@@ -161,9 +177,16 @@ Return ONLY the JSON object with no explanation.
         modelOverride: String = "",
     ): ApiKeyTestResult = withContext(Dispatchers.IO) {
         val modelsUrl = resolveModelsUrl(baseUrl)
+        if (!isBaseUrlAllowed(modelsUrl)) {
+            return@withContext ApiKeyTestResult(
+                false,
+                "Cleartext HTTP is only allowed for 127.0.0.1 / localhost (use HTTPS for remote hosts)",
+            )
+        }
         val modelsAttempt = runCatching {
             val conn = (URL(modelsUrl).openConnection() as HttpURLConnection)
             conn.requestMethod = "GET"
+            conn.instanceFollowRedirects = false
             conn.connectTimeout = TEST_TIMEOUT_MS
             conn.readTimeout = TEST_TIMEOUT_MS
             conn.setRequestProperty("Accept", "application/json")
@@ -220,11 +243,17 @@ Return ONLY the JSON object with no explanation.
         if (cleaned.isEmpty()) return@withContext LocalAiParseResult.Failure("Prompt is empty")
 
         val endpoint = resolveChatCompletionsUrl(config.baseUrl)
+        if (!isBaseUrlAllowed(endpoint)) {
+            return@withContext LocalAiParseResult.Failure(
+                "Cleartext HTTP is only allowed for 127.0.0.1 / localhost",
+            )
+        }
         val model = config.modelOverride.trim().ifEmpty { "local-model" }
 
         fun buildPayload(includeResponseFormat: Boolean): String = buildJsonObject {
             put("model", model)
             put("temperature", 0.1)
+            put("max_tokens", 256)
             if (includeResponseFormat) {
                 putJsonObject("response_format") {
                     put("type", "json_object")
@@ -277,6 +306,7 @@ Return ONLY the JSON object with no explanation.
     ): Pair<Int, String> {
         val conn = (URL(endpoint).openConnection() as HttpURLConnection)
         conn.requestMethod = "POST"
+        conn.instanceFollowRedirects = false
         conn.connectTimeout = connectTimeoutMs
         conn.readTimeout = readTimeoutMs
         conn.doOutput = true

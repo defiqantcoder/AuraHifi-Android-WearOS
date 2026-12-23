@@ -3,6 +3,7 @@ package com.vibeplay.app.data
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import com.vibeplay.core.database.ArtworkCacheEvictor
 import com.vibeplay.core.database.dao.LibraryDao
 import com.vibeplay.core.database.entity.AlbumEntity
 import com.vibeplay.core.database.entity.LyricsCacheEntity
@@ -554,8 +555,8 @@ class MetadataAndLyricsEnricher(
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        val target = File(artCacheDir, "${albumId}_enriched_${System.currentTimeMillis()}.jpg")
-        target.writeBytes(bytes)
+        val target = writeAndPruneEnrichedArtwork(artCacheDir, albumId, bytes)
+        ArtworkCacheEvictor.evictToLimit(artCacheDir)
         Uri.fromFile(target).toString()
     }.getOrNull()
 
@@ -698,6 +699,48 @@ class MetadataAndLyricsEnricher(
             val resolved = runCatching { URL(URL(currentUrl), rawLoc).toString() }.getOrNull()
                 ?: return null
             return validateOutboundUrl(resolved, addonRegistry, allowedAddonIds)
+        }
+
+        /**
+         * Stores enriched artwork for [albumId], reusing an existing `${albumId}_enriched_*.jpg`
+         * when the image bytes are identical and pruning any older enriched cache files for that
+         * album so repeated enrichments never accumulate orphaned JPEGs.
+         */
+        internal fun writeAndPruneEnrichedArtwork(
+            artCacheDir: File,
+            albumId: String,
+            bytes: ByteArray,
+            nowMs: Long = System.currentTimeMillis(),
+        ): File {
+            artCacheDir.mkdirs()
+            val prefix = "${albumId}_enriched_"
+            val existingForAlbum = artCacheDir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith(prefix) && it.name.endsWith(".jpg") }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+
+            val duplicate = existingForAlbum.firstOrNull { candidate ->
+                candidate.length() == bytes.size.toLong() &&
+                    runCatching { candidate.readBytes().contentEquals(bytes) }.getOrDefault(false)
+            }
+            if (duplicate != null) {
+                runCatching { duplicate.setLastModified(nowMs) }
+                existingForAlbum.forEach { old ->
+                    if (old != duplicate) runCatching { old.delete() }
+                }
+                return duplicate
+            }
+
+            var target = File(artCacheDir, "${prefix}${nowMs}.jpg")
+            var suffix = 1
+            while (target.exists()) {
+                target = File(artCacheDir, "${prefix}${nowMs}_${suffix++}.jpg")
+            }
+            target.writeBytes(bytes)
+            existingForAlbum.forEach { old ->
+                if (old != target) runCatching { old.delete() }
+            }
+            return target
         }
     }
 }

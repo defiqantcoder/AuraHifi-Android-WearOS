@@ -18,31 +18,42 @@ enum class ApiKeyProvider(
     val ivPrefKey: String,
     val ctPrefKey: String,
     val optInPrefKey: String,
+    val keyAlias: String,
+    val keyVersionPrefKey: String,
 ) {
     GEMINI(
         ivPrefKey = "gemini_iv",
         ctPrefKey = "gemini_ct",
         optInPrefKey = "gemini_opt_in",
+        keyAlias = "vibeplay_secret_gemini_v2",
+        keyVersionPrefKey = "gemini_key_ver",
     ),
     DISCOGS(
         ivPrefKey = "discogs_iv",
         ctPrefKey = "discogs_ct",
         optInPrefKey = "discogs_opt_in",
+        keyAlias = "vibeplay_secret_discogs_v2",
+        keyVersionPrefKey = "discogs_key_ver",
     ),
     MUSICBRAINZ(
         ivPrefKey = "musicbrainz_iv",
         ctPrefKey = "musicbrainz_ct",
         optInPrefKey = "musicbrainz_opt_in",
+        keyAlias = "vibeplay_secret_musicbrainz_v2",
+        keyVersionPrefKey = "musicbrainz_key_ver",
     ),
     ACOUSTID(
         ivPrefKey = "acoustid_iv",
         ctPrefKey = "acoustid_ct",
         optInPrefKey = "acoustid_opt_in",
+        keyAlias = "vibeplay_secret_acoustid_v2",
+        keyVersionPrefKey = "acoustid_key_ver",
     ),
 }
 
 /**
- * Hardware-backed Android Keystore secret storage using AES-256-GCM.
+ * Hardware-backed Android Keystore secret storage using AES-256-GCM with per-provider
+ * key aliases (plus backwards-compatible read fallback for the legacy v1 alias).
  *
  * Used strictly for optional user-supplied credentials (Gemini, Discogs,
  * MusicBrainz contact/User-Agent, AcoustID). Keys are never logged, never stored
@@ -60,12 +71,13 @@ class KeystoreSecretStore(context: Context) {
         }
         return runCatching {
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey(provider.keyAlias))
             val iv = cipher.iv
             val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
             prefs.edit()
                 .putString(provider.ivPrefKey, Base64.encodeToString(iv, Base64.NO_WRAP))
                 .putString(provider.ctPrefKey, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+                .putInt(provider.keyVersionPrefKey, KEY_VERSION_PER_PROVIDER)
                 .apply()
             true
         }.getOrDefault(false)
@@ -74,13 +86,23 @@ class KeystoreSecretStore(context: Context) {
     fun getKey(provider: ApiKeyProvider): String? {
         val ivB64 = prefs.getString(provider.ivPrefKey, null) ?: return null
         val ctB64 = prefs.getString(provider.ctPrefKey, null) ?: return null
-        return runCatching {
-            val iv = Base64.decode(ivB64, Base64.NO_WRAP)
-            val ct = Base64.decode(ctB64, Base64.NO_WRAP)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            String(cipher.doFinal(ct), Charsets.UTF_8)
-        }.getOrNull()
+        val iv = runCatching { Base64.decode(ivB64, Base64.NO_WRAP) }.getOrNull() ?: return null
+        val ct = runCatching { Base64.decode(ctB64, Base64.NO_WRAP) }.getOrNull() ?: return null
+
+        val keyVersion = prefs.getInt(provider.keyVersionPrefKey, KEY_VERSION_LEGACY_V1)
+        if (keyVersion >= KEY_VERSION_PER_PROVIDER) {
+            decryptWithAlias(provider.keyAlias, iv, ct)?.let { return it }
+            // Fallback in case metadata version drifted from legacy ciphertext
+            return decryptWithAlias(LEGACY_KEY_ALIAS_V1, iv, ct)
+        }
+
+        // Legacy v1 entry: read using legacy alias and transparently migrate to isolated v2 alias
+        val legacyPlaintext = decryptWithAlias(LEGACY_KEY_ALIAS_V1, iv, ct)
+            ?: decryptWithAlias(provider.keyAlias, iv, ct)
+        if (legacyPlaintext != null) {
+            saveKey(provider, legacyPlaintext)
+        }
+        return legacyPlaintext
     }
 
     fun hasKey(provider: ApiKeyProvider): Boolean =
@@ -90,7 +112,9 @@ class KeystoreSecretStore(context: Context) {
         prefs.edit()
             .remove(provider.ivPrefKey)
             .remove(provider.ctPrefKey)
+            .remove(provider.keyVersionPrefKey)
             .apply()
+        deleteKeystoreAlias(provider.keyAlias)
     }
 
     fun isOptInEnabled(provider: ApiKeyProvider): Boolean =
@@ -109,9 +133,12 @@ class KeystoreSecretStore(context: Context) {
         ApiKeyProvider.entries.forEach { provider ->
             editor.remove(provider.ivPrefKey)
             editor.remove(provider.ctPrefKey)
+            editor.remove(provider.keyVersionPrefKey)
             editor.putBoolean(provider.optInPrefKey, false)
+            deleteKeystoreAlias(provider.keyAlias)
         }
         editor.apply()
+        deleteKeystoreAlias(LEGACY_KEY_ALIAS_V1)
     }
 
     // Backwards-compatible Gemini convenience accessors
@@ -122,14 +149,34 @@ class KeystoreSecretStore(context: Context) {
     fun isGeminiOptInEnabled(): Boolean = isOptInEnabled(ApiKeyProvider.GEMINI)
     fun setGeminiOptInEnabled(enabled: Boolean) = setOptInEnabled(ApiKeyProvider.GEMINI, enabled)
 
-    private fun getOrCreateSecretKey(): SecretKey {
+    private fun decryptWithAlias(alias: String, iv: ByteArray, ciphertext: ByteArray): String? =
+        runCatching {
+            val key = getExistingSecretKey(alias) ?: return@runCatching null
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        }.getOrNull()
+
+    private fun getExistingSecretKey(alias: String): SecretKey? = runCatching {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        keyStore.getKey(alias, null) as? SecretKey
+    }.getOrNull()
+
+    private fun deleteKeystoreAlias(alias: String) {
+        runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(alias)) {
+                keyStore.deleteEntry(alias)
+            }
+        }
+    }
+
+    private fun getOrCreateSecretKey(alias: String): SecretKey {
+        getExistingSecretKey(alias)?.let { return it }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
+            alias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
         )
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -144,7 +191,9 @@ class KeystoreSecretStore(context: Context) {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_TAG_BITS = 128
-        private const val KEY_ALIAS = "vibeplay_gemini_api_key_v1"
+        private const val LEGACY_KEY_ALIAS_V1 = "vibeplay_gemini_api_key_v1"
+        private const val KEY_VERSION_LEGACY_V1 = 1
+        private const val KEY_VERSION_PER_PROVIDER = 2
         private const val PREFS_NAME = "vibeplay_secure_secrets"
     }
 }

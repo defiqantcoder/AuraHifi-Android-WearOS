@@ -59,6 +59,7 @@ import com.vibeplay.app.ui.theme.LocalAuraMono
 import com.vibeplay.core.database.entity.PlaylistEntity
 import com.vibeplay.core.database.entity.TrackEntity
 import com.vibeplay.core.model.SmartPlaylistQuery
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -125,8 +126,13 @@ fun SmartPlaylistsScreen(
         ascending = ascending,
     )
 
+    var hasExecutedInitialQuery by remember { mutableStateOf(false) }
     LaunchedEffect(activeQuery, allTracks.size) {
+        if (hasExecutedInitialQuery) {
+            delay(180L)
+        }
         matchedIds = onExecuteQuery(activeQuery)
+        hasExecutedInitialQuery = true
     }
 
     val tracksById = remember(allTracks) { allTracks.associateBy { it.id } }

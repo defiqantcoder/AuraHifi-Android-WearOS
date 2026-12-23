@@ -1,5 +1,6 @@
 package com.vibeplay.app.data
 
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -95,5 +96,37 @@ class AddonRegistryHostEnforcementTest {
                 allowedAddonIds = lyricsAddon,
             ),
         )
+    }
+
+    @Test
+    fun writeAndPruneEnrichedArtwork_deduplicatesAndPrunesOlderFilesPerAlbum() {
+        val tempDir = Files.createTempDirectory("vibeplay_art_test").toFile()
+        try {
+            val bytesA = ByteArray(512) { 0x1A }
+            val bytesB = ByteArray(512) { 0x2B }
+            val otherBytes = ByteArray(512) { 0x3C }
+
+            val first = MetadataAndLyricsEnricher.writeAndPruneEnrichedArtwork(tempDir, "alb1", bytesA, nowMs = 1000L)
+            val other = MetadataAndLyricsEnricher.writeAndPruneEnrichedArtwork(tempDir, "alb2", otherBytes, nowMs = 1001L)
+
+            // Same bytes for same album reuses the existing file instead of duplicating
+            val dedup = MetadataAndLyricsEnricher.writeAndPruneEnrichedArtwork(tempDir, "alb1", bytesA, nowMs = 2000L)
+            assertEquals(first.absolutePath, dedup.absolutePath)
+
+            // New bytes for alb1 writes a new file and prunes the older alb1 file while preserving alb2
+            val updated = MetadataAndLyricsEnricher.writeAndPruneEnrichedArtwork(tempDir, "alb1", bytesB, nowMs = 3000L)
+            assertFalse(first.exists())
+            assertTrue(updated.exists())
+            assertTrue(other.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun apiKeyProviders_declareDistinctPerProviderKeystoreAliases() {
+        val aliases = ApiKeyProvider.entries.map { it.keyAlias }
+        assertEquals(ApiKeyProvider.entries.size, aliases.toSet().size)
+        assertTrue(aliases.none { it == "vibeplay_gemini_api_key_v1" })
     }
 }

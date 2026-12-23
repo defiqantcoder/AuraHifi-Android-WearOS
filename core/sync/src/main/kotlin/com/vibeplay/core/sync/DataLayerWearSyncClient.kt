@@ -138,9 +138,7 @@ class DataLayerWearSyncClient(context: Context) : WearSyncClient {
 
     suspend fun getPlaybackStateNow(): WearPlaybackState {
         val response = sendRequestWithRetry(WearSyncPaths.GET_PLAYBACK_STATE, ByteArray(0))
-            ?: return WearPlaybackState(isConnected = false)
-        return WearSyncCodec.decodeOrNull<WearPlaybackState>(response)?.copy(isConnected = true)
-            ?: WearPlaybackState(isConnected = true)
+        return decodePlaybackStateResponse(response)
     }
 
     private suspend fun sendRequestWithRetry(
@@ -198,5 +196,18 @@ class DataLayerWearSyncClient(context: Context) : WearSyncClient {
         const val MAX_NOW_PLAYING_THUMB_BYTES = 8 * 1024
         const val MAX_BROWSE_THUMB_BYTES = 2_560
         const val MAX_BROWSE_THUMBS_PER_PAGE = 12
+
+        /**
+         * Decodes a phone playback-state RPC payload. Null, empty, or corrupt payloads are
+         * treated as disconnected/stale (`isConnected = false`) so the watch triggers recovery.
+         */
+        internal fun decodePlaybackStateResponse(response: ByteArray?): WearPlaybackState {
+            if (response == null || response.isEmpty()) {
+                return WearPlaybackState(isConnected = false)
+            }
+            val decoded = WearSyncCodec.decodeOrNull<WearPlaybackState>(response)
+                ?: return WearPlaybackState(isConnected = false)
+            return decoded.copy(isConnected = true)
+        }
     }
 }

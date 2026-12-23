@@ -570,11 +570,20 @@ fun NowPlayingScreen(
                     val density = LocalDensity.current
                     val rowHeightPx = with(density) { 48.dp.toPx() }
                     val latestCount by rememberUpdatedState(queueTracks.size)
+                    val queueKeys = remember(queueTracks) {
+                        val seen = HashMap<String, Int>(queueTracks.size)
+                        queueTracks.map { t ->
+                            val occurrence = seen[t.id] ?: 0
+                            seen[t.id] = occurrence + 1
+                            "${t.id}#$occurrence"
+                        }
+                    }
                     LazyColumn(
                         modifier = Modifier.height(300.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        itemsIndexed(queueTracks, key = { idx, t -> "${t.id}_$idx" }) { idx, qTrack ->
+                        itemsIndexed(queueTracks, key = { idx, _ -> queueKeys[idx] }) { idx, qTrack ->
+                            val itemKey = queueKeys[idx]
                             val isCurrent = idx == currentQueueIndex
                             var dragDelta by remember { mutableFloatStateOf(0f) }
                             val currentIdx by rememberUpdatedState(idx)
@@ -587,7 +596,7 @@ fun NowPlayingScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelectQueueIndex(idx) },
+                                    .clickable { onSelectQueueIndex(currentIdx) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -602,7 +611,7 @@ fun NowPlayingScreen(
                                         tint = colors.onSurfaceVariant,
                                         modifier = Modifier
                                             .size(20.dp)
-                                            .pointerInput(qTrack.id) {
+                                            .pointerInput(itemKey) {
                                                 detectVerticalDragGestures(
                                                     onDragStart = { dragDelta = 0f },
                                                     onDragEnd = { dragDelta = 0f },
@@ -641,7 +650,7 @@ fun NowPlayingScreen(
                                         tint = colors.onSurfaceVariant,
                                         modifier = Modifier
                                             .size(18.dp)
-                                            .clickable { onRemoveFromQueue(idx) },
+                                            .clickable { onRemoveFromQueue(currentIdx) },
                                     )
                                 }
                             }

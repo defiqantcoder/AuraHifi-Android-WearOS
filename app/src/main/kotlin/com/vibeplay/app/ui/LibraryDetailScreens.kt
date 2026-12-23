@@ -716,6 +716,15 @@ fun TrackCollectionDetailScreen(
         )
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
+        val collectionKeys = remember(collectionTracks) {
+            val seen = HashMap<String, Int>(collectionTracks.size)
+            collectionTracks.map { t ->
+                val occurrence = seen[t.id] ?: 0
+                seen[t.id] = occurrence + 1
+                "${t.id}#$occurrence"
+            }
+        }
+
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(16.dp),
@@ -743,7 +752,7 @@ fun TrackCollectionDetailScreen(
                     onQueueAll = { onQueueTracks(collectionTracks) },
                 )
             }
-            itemsIndexed(collectionTracks, key = { idx, t -> "${t.id}_$idx" }) { idx, track ->
+            itemsIndexed(collectionTracks, key = { idx, _ -> collectionKeys[idx] }) { idx, track ->
                 val currentIdx by rememberUpdatedState(idx)
                 var dragDelta by remember { mutableFloatStateOf(0f) }
                 DetailTrackRow(
@@ -773,7 +782,7 @@ fun TrackCollectionDetailScreen(
                         if (selectionMode) {
                             selectedIds = if (track.id in selectedIds) selectedIds - track.id else selectedIds + track.id
                         } else {
-                            onPlayTracks(collectionTracks, idx, false)
+                            onPlayTracks(collectionTracks, currentIdx, false)
                         }
                     },
                     onLongClick = {

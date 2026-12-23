@@ -1,6 +1,7 @@
 package com.vibeplay.core.sync
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -72,6 +73,23 @@ class WearSyncProtocolTest {
     fun corruptBytesReturnNullSafely() {
         assertNull(WearSyncCodec.decodeOrNull<WearPlaybackState>(ByteArray(0)))
         assertNull(WearSyncCodec.decodeOrNull<WearPlaybackState>("{bad-json".toByteArray()))
+    }
+
+    @Test
+    fun decodePlaybackStateResponse_treatsNullEmptyOrCorruptAsDisconnected() {
+        assertFalse(DataLayerWearSyncClient.decodePlaybackStateResponse(null).isConnected)
+        assertFalse(DataLayerWearSyncClient.decodePlaybackStateResponse(ByteArray(0)).isConnected)
+        assertFalse(DataLayerWearSyncClient.decodePlaybackStateResponse("{bad-json".toByteArray()).isConnected)
+
+        val valid = WearPlaybackState(
+            trackId = "t9",
+            title = "Connected Track",
+            isPlaying = true,
+            isConnected = false,
+        )
+        val decoded = DataLayerWearSyncClient.decodePlaybackStateResponse(WearSyncCodec.encode(valid))
+        assertTrue(decoded.isConnected)
+        assertEquals("t9", decoded.trackId)
     }
 
     @Test

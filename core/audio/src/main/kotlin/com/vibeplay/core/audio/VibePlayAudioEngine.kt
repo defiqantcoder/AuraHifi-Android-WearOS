@@ -327,6 +327,12 @@ class VibePlayAudioEngine(
     @Volatile private var activeCrossfadeTrackId: String? = null
     @Volatile private var handoffTrackId: String? = null
     @Volatile private var handoffPositionMs: Long = 0L
+    @Volatile private var completedTrackIdDispatched: String? = null
+
+    private val mediaAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .build()
 
     private val pcmBridgeProcessor = VibePlayPcmBridgeProcessor(
         activeDspAddons = { dspAddons.toList() },
@@ -370,13 +376,8 @@ class VibePlayAudioEngine(
             }
         }
 
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-            .build()
-
         player = ExoPlayer.Builder(appContext, renderersFactory)
-            .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
+            .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
@@ -385,22 +386,32 @@ class VibePlayAudioEngine(
             object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     _isPlaying.value = isPlaying
+                    if (!isPlaying && activeCrossfadeTrackId != null) {
+                        stopCrossfadeOverlap()
+                    }
                     refreshSignalPath()
+                }
+
+                override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+                    if (playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE) {
+                        stopCrossfadeOverlap()
+                    }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
                     if (playbackState == Player.STATE_READY) {
                         _durationMs.value = player.duration.coerceAtLeast(0L)
                     } else if (playbackState == Player.STATE_ENDED) {
-                        currentTrack?.id?.let(onTrackCompleted)
+                        currentTrack?.id?.let(::dispatchTrackCompletedOnce)
                     }
                     refreshSignalPath()
                 }
 
                 override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-                    // Reset cached format on gapless/queue transitions so routing aligns with the new track.
+                    // Reset cached format and completion guard on gapless/queue transitions so routing aligns with the new track.
                     observedFormatSampleRateHz = null
                     observedFormatBitDepth = null
+                    completedTrackIdDispatched = null
                     reconcileHardwareRouting()
                     refreshSignalPath()
                 }
@@ -494,9 +505,11 @@ class VibePlayAudioEngine(
      * Loads a rich [Track] with exact codec/sampleRate/bitDepth/ReplayGain metadata.
      */
     suspend fun loadTrack(track: Track, autoPlay: Boolean = true) {
-        val resumeOverlapPos = if (handoffTrackId == track.id) handoffPositionMs else 0L
+        val isCrossfadeHandoff = handoffTrackId == track.id
+        val resumeOverlapPos = if (isCrossfadeHandoff) handoffPositionMs else 0L
         handoffTrackId = null
         handoffPositionMs = 0L
+        completedTrackIdDispatched = null
         stopCrossfadeOverlap()
 
         currentTrack = track
@@ -517,6 +530,10 @@ class VibePlayAudioEngine(
             .setUri(Uri.parse(track.uri))
             .setMediaMetadata(metadataBuilder.build())
             .build()
+        if (isCrossfadeHandoff) {
+            // Re-verify audio focus & ducking on the primary player when taking over from crossfadePlayer.
+            player.setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ true)
+        }
         player.volume = 1.0f
         player.setMediaItem(mediaItem, resumeOverlapPos)
         player.prepare()
@@ -527,6 +544,8 @@ class VibePlayAudioEngine(
     }
 
     override suspend fun load(trackId: String, uri: String, autoPlay: Boolean) {
+        completedTrackIdDispatched = null
+        stopCrossfadeOverlap()
         if (currentTrack?.id != trackId) {
             currentTrack = Track(
                 id = trackId,
@@ -644,16 +663,20 @@ class VibePlayAudioEngine(
     private fun isCrossfadeOverlapPermitted(): Boolean =
         crossfadeDurationSec > 0 &&
             !android14BitPerfectActive &&
+            player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+            completedTrackIdDispatched != currentTrack?.id &&
             !(exclusiveModeEnabled && experimentalDirectUsbfsEnabled && dacMonitor.currentDirectSession() != null)
+
+    private fun dispatchTrackCompletedOnce(trackId: String) {
+        if (completedTrackIdDispatched == trackId) return
+        completedTrackIdDispatched = trackId
+        onTrackCompleted(trackId)
+    }
 
     private fun ensureCrossfadePlayer(): ExoPlayer {
         crossfadePlayer?.let { return it }
-        val audioAttrs = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
-            .build()
         return ExoPlayer.Builder(appContext)
-            .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ false)
+            .setAudioAttributes(mediaAudioAttributes, /* handleAudioFocus = */ false)
             .build()
             .also { crossfadePlayer = it }
     }
@@ -810,8 +833,9 @@ class VibePlayAudioEngine(
                             handoffTrackId = nextTrack.id
                             handoffPositionMs = cf.currentPosition.coerceAtLeast(0L)
                             stopCrossfadeOverlap()
+                            player.pause()
                             player.volume = 1.0f
-                            currentTrack?.id?.let(onTrackCompleted)
+                            currentTrack?.id?.let(::dispatchTrackCompletedOnce)
                         }
                     } else {
                         if (activeCrossfadeTrackId != null) {
