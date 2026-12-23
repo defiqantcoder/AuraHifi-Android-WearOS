@@ -253,4 +253,26 @@ class SignalPathEvaluatorTest {
         assertFalse(result.isBitPerfect)
         assertEquals(48_000, result.outputSampleRateHz)
     }
+
+    @Test
+    fun disablingDirectUsbfs_fallsBackToAndroid14BitPerfectWhenSupported() {
+        val result = SignalPathEvaluator.evaluate(
+            SignalPathEvaluator.EvaluationInput(
+                sourceCodec = "flac",
+                sourceSampleRateHz = 96_000,
+                sourceBitDepth = 24,
+                activeDevice = usbDac(),
+                exclusiveModeRequested = true,
+                directUsbSessionActive = false,
+                android14BitPerfectActive = true,
+                activeDspStageNames = emptyList(),
+                uac2Telemetry = null,
+            ),
+        )
+
+        assertEquals(OutputTransportMode.ANDROID14_BIT_PERFECT, result.transportMode)
+        assertTrue(result.isBitPerfect)
+        assertEquals(96_000, result.outputSampleRateHz)
+        assertNull(result.activeAltSetting)
+    }
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -40,6 +41,8 @@ import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.CheckBox
 import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DragHandle
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.AutoFixHigh
@@ -66,16 +69,20 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -90,15 +97,33 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Simple in-memory LRU cache for embedded/folder album artwork decoded off the main thread.
+ * Byte-sized in-memory LRU cache (16 MB max) for downsampled album artwork decoded off the main thread.
+ * Prevents OutOfMemoryError crashes on libraries with high-resolution embedded covers.
  */
 private object ArtBitmapCache {
-    private val cache = object : LruCache<String, ImageBitmap>(48) {}
-
-    fun get(key: String): ImageBitmap? = cache.get(key)
-    fun put(key: String, bitmap: ImageBitmap) {
-        cache.put(key, bitmap)
+    private const val MAX_BYTES = 16 * 1024 * 1024
+    private val cache = object : LruCache<String, Bitmap>(MAX_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) {
+        if (bitmap.allocationByteCount <= MAX_BYTES / 4) {
+            cache.put(key, bitmap)
+        }
+    }
+}
+
+private fun calculateInSampleSize(srcW: Int, srcH: Int, reqSize: Int): Int {
+    var sample = 1
+    if (srcH > reqSize || srcW > reqSize) {
+        val halfH = srcH / 2
+        val halfW = srcW / 2
+        while (halfH / sample >= reqSize && halfW / sample >= reqSize) {
+            sample *= 2
+        }
+    }
+    return sample.coerceAtLeast(1)
 }
 
 @Composable
@@ -109,36 +134,50 @@ fun ArtworkThumbnail(
     cornerRadius: Dp = 4.dp,
 ) {
     val context = LocalContext.current
+    val density = androidx.compose.ui.platform.LocalDensity.current
     val colors = LocalAuraColors.current
-    var bitmap by remember(artUri) { mutableStateOf(artUri?.let { ArtBitmapCache.get(it) }) }
+    val targetPx = remember(size, density) {
+        with(density) { size.roundToPx() }.coerceIn(96, 512)
+    }
+    val cacheKey = if (artUri.isNullOrBlank()) null else "$artUri@$targetPx"
+    var bitmap by remember(cacheKey) { mutableStateOf(cacheKey?.let { ArtBitmapCache.get(it)?.asImageBitmap() }) }
 
-    LaunchedEffect(artUri) {
-        if (artUri.isNullOrBlank() || bitmap != null) return@LaunchedEffect
-        val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                val decoded: Bitmap? = if (artUri.startsWith("http://") || artUri.startsWith("https://")) {
+    LaunchedEffect(cacheKey) {
+        if (artUri.isNullOrBlank() || cacheKey == null || bitmap != null) return@LaunchedEffect
+        val decoded: Bitmap? = withContext(Dispatchers.IO) {
+            try {
+                val bytes: ByteArray? = if (artUri.startsWith("http://") || artUri.startsWith("https://")) {
                     val conn = java.net.URL(artUri).openConnection() as java.net.HttpURLConnection
+                    conn.instanceFollowRedirects = true
                     conn.connectTimeout = 6_000
                     conn.readTimeout = 6_000
                     try {
-                        if (conn.responseCode in 200..299) {
-                            conn.inputStream.use { BitmapFactory.decodeStream(it) }
-                        } else null
+                        if (conn.responseCode in 200..299) conn.inputStream.use { it.readBytes() } else null
                     } finally {
                         conn.disconnect()
                     }
                 } else {
                     val uri = Uri.parse(artUri)
-                    context.contentResolver.openInputStream(uri)?.use { stream ->
-                        BitmapFactory.decodeStream(stream)
-                    }
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 }
-                decoded?.asImageBitmap()
-            }.getOrNull()
+                if (bytes == null || bytes.isEmpty()) return@withContext null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, targetPx)
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         }
-        if (loaded != null) {
-            ArtBitmapCache.put(artUri, loaded)
-            bitmap = loaded
+        if (decoded != null) {
+            ArtBitmapCache.put(cacheKey, decoded)
+            bitmap = decoded.asImageBitmap()
         }
     }
 
@@ -639,12 +678,16 @@ fun TrackCollectionDetailScreen(
     onSaveSelectedAsPlaylist: (String, List<TrackEntity>) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
-    onEnrichAlbum: (() -> Unit)? = null,
-    onViewAlbumMetadata: (() -> Unit)? = null,
+    editableOrder: Boolean = false,
+    onReorderTrack: ((fromIndex: Int, toIndex: Int) -> Unit)? = null,
+    onRemoveTrack: ((index: Int) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
     val mono = LocalAuraMono.current
+    val density = LocalDensity.current
+    val dragStepPx = with(density) { 56.dp.toPx() }
+    val latestCount by rememberUpdatedState(collectionTracks.size)
     var selectionMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showSaveDialog by remember { mutableStateOf(false) }
@@ -700,7 +743,9 @@ fun TrackCollectionDetailScreen(
                     onQueueAll = { onQueueTracks(collectionTracks) },
                 )
             }
-            itemsIndexed(collectionTracks, key = { _, t -> t.id }) { idx, track ->
+            itemsIndexed(collectionTracks, key = { idx, t -> "${t.id}_$idx" }) { idx, track ->
+                val currentIdx by rememberUpdatedState(idx)
+                var dragDelta by remember { mutableFloatStateOf(0f) }
                 DetailTrackRow(
                     track = track,
                     displayNumber = idx + 1,
@@ -708,6 +753,22 @@ fun TrackCollectionDetailScreen(
                     isCurrent = track.id == currentTrackId,
                     selectionMode = selectionMode,
                     isSelected = track.id in selectedIds,
+                    showDragHandle = editableOrder && !selectionMode && onReorderTrack != null,
+                    onDragVertical = { delta ->
+                        dragDelta += delta
+                        val steps = (dragDelta / dragStepPx).toInt()
+                        if (steps != 0) {
+                            val target = (currentIdx + steps).coerceIn(0, (latestCount - 1).coerceAtLeast(0))
+                            if (target != currentIdx) {
+                                onReorderTrack?.invoke(currentIdx, target)
+                            }
+                            dragDelta -= steps * dragStepPx
+                        }
+                    },
+                    onDragReset = { dragDelta = 0f },
+                    onRemove = if (editableOrder && !selectionMode && onRemoveTrack != null) {
+                        { onRemoveTrack(currentIdx) }
+                    } else null,
                     onClick = {
                         if (selectionMode) {
                             selectedIds = if (track.id in selectedIds) selectedIds - track.id else selectedIds + track.id
@@ -1286,6 +1347,10 @@ private fun DetailTrackRow(
     isCurrent: Boolean,
     selectionMode: Boolean,
     isSelected: Boolean,
+    showDragHandle: Boolean = false,
+    onDragVertical: ((Float) -> Unit)? = null,
+    onDragReset: (() -> Unit)? = null,
+    onRemove: (() -> Unit)? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onToggleFavorite: () -> Unit,
@@ -1328,6 +1393,25 @@ private fun DetailTrackRow(
                     contentDescription = null,
                     tint = if (isSelected) colors.signalAmber else colors.onSurfaceVariant,
                     modifier = Modifier.size(20.dp),
+                )
+            } else if (showDragHandle && onDragVertical != null) {
+                Icon(
+                    imageVector = Icons.Outlined.DragHandle,
+                    contentDescription = stringResource(R.string.cd_drag_reorder),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .pointerInput(track.id) {
+                            detectVerticalDragGestures(
+                                onDragStart = { onDragReset?.invoke() },
+                                onDragEnd = { onDragReset?.invoke() },
+                                onDragCancel = { onDragReset?.invoke() },
+                                onVerticalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onDragVertical(dragAmount)
+                                },
+                            )
+                        },
                 )
             } else {
                 Text(
@@ -1372,6 +1456,16 @@ private fun DetailTrackRow(
                     .size(20.dp)
                     .clickable(onClick = onToggleFavorite),
             )
+            if (onRemove != null) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = stringResource(R.string.cd_remove_item),
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clickable(onClick = onRemove),
+                )
+            }
             Icon(
                 imageVector = Icons.Outlined.MoreVert,
                 contentDescription = stringResource(R.string.cd_track_options),

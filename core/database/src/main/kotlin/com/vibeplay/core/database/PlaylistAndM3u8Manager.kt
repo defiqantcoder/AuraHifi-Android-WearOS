@@ -112,6 +112,13 @@ class PlaylistManager(
         setPlaylistTracks(playlistId, current)
     }
 
+    suspend fun removeTrackAt(playlistId: String, index: Int) {
+        val current = playlistDao.getPlaylistTracksOnce(playlistId).map { it.id }.toMutableList()
+        if (index !in current.indices) return
+        current.removeAt(index)
+        setPlaylistTracks(playlistId, current)
+    }
+
     suspend fun toggleFavorite(trackId: String): Boolean {
         val track = libraryDao.getTrackById(trackId) ?: return false
         val next = !track.isFavorite

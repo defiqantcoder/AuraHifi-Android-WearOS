@@ -16,16 +16,25 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +67,7 @@ fun SignalPathSheet(
     val colors = LocalAuraColors.current
     val mono = LocalAuraMono.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showModeExplain by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -93,11 +103,25 @@ fun SignalPathSheet(
                     -> colors.signalAmber
                     else -> colors.onSurfaceVariant
                 }
-                Text(
-                    text = transportModeLabel(signalPath?.transportMode),
-                    style = mono.monoSm,
-                    color = badgeColor,
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clickable { showModeExplain = true }
+                        .padding(vertical = 2.dp),
+                ) {
+                    Text(
+                        text = transportModeLabel(signalPath?.transportMode),
+                        style = mono.monoSm,
+                        color = badgeColor,
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.Info,
+                        contentDescription = stringResource(R.string.cd_signal_mode_info),
+                        tint = badgeColor,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
             }
 
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
@@ -380,6 +404,33 @@ fun SignalPathSheet(
             Spacer(modifier = Modifier.height(4.dp))
         }
     }
+
+    if (showModeExplain) {
+        AlertDialog(
+            onDismissRequest = { showModeExplain = false },
+            containerColor = colors.surfaceElevated,
+            title = { Text(stringResource(R.string.signal_explain_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = transportModeLabel(signalPath?.transportMode),
+                        style = mono.monoMd,
+                        color = if (signalPath?.isBitPerfect == true) colors.phosphorMint else colors.signalAmber,
+                    )
+                    Text(
+                        text = transportModeExplanation(signalPath?.transportMode),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showModeExplain = false }) {
+                    Text(stringResource(R.string.action_close), color = colors.signalAmber)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -418,4 +469,14 @@ private fun transportModeLabel(mode: OutputTransportMode?): String = when (mode)
     OutputTransportMode.RESAMPLED -> stringResource(R.string.status_transport_resampled)
     OutputTransportMode.FALLBACK_AAUDIO -> stringResource(R.string.status_transport_aaudio)
     null -> stringResource(R.string.status_bit_perfect_ready)
+}
+
+@Composable
+private fun transportModeExplanation(mode: OutputTransportMode?): String = when (mode) {
+    OutputTransportMode.DIRECT_USB_BIT_PERFECT -> stringResource(R.string.signal_explain_direct_usb)
+    OutputTransportMode.ANDROID14_BIT_PERFECT -> stringResource(R.string.signal_explain_android14)
+    OutputTransportMode.DSP_PROCESSED -> stringResource(R.string.signal_explain_dsp)
+    OutputTransportMode.RESAMPLED -> stringResource(R.string.signal_explain_resampled)
+    OutputTransportMode.FALLBACK_AAUDIO -> stringResource(R.string.signal_explain_aaudio)
+    null -> stringResource(R.string.signal_explain_idle)
 }

@@ -26,17 +26,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Sort
+import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -104,7 +109,9 @@ fun LibraryHubScreen(
     showSearchBar: Boolean,
     onSearchQueryChange: (String) -> Unit,
     onAddMusicFolder: () -> Unit,
+    onRescanFolders: (() -> Unit)? = null,
     onPlayTracks: (List<TrackEntity>, Int) -> Unit,
+    onShuffleTracks: ((List<TrackEntity>) -> Unit)? = null,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenAlbum: (AlbumEntity) -> Unit,
     onOpenArtist: (ArtistEntity) -> Unit,
@@ -123,15 +130,24 @@ fun LibraryHubScreen(
     var sortOption by rememberSaveable { mutableStateOf(TrackSortOption.TITLE) }
     var sortAscending by rememberSaveable { mutableStateOf(true) }
 
+    // Per-section independent search queries so searching one tab never filters another
+    var tabQueries by remember { mutableStateOf<Map<LibraryTab, String>>(emptyMap()) }
+    val activeQuery = tabQueries[selectedTab] ?: ""
+
+    val updateSectionQuery: (String) -> Unit = { next ->
+        tabQueries = tabQueries + (selectedTab to next)
+    }
+
     val artistNames = remember(artists) { artists.associateBy({ it.id }, { it.name }) }
     val artistsById = remember(artists) { artists.associateBy { it.id } }
     val albumNames = remember(albums) { albums.associateBy({ it.id }, { it.title }) }
+    val tracksByAlbumId = remember(tracks) { tracks.groupBy { it.albumId } }
 
-    val filteredTracks = remember(tracks, searchQuery, sortOption, sortAscending, artistNames, albumNames) {
+    val filteredTracks = remember(tracks, activeQuery, sortOption, sortAscending, artistNames, albumNames) {
+        val q = activeQuery.trim().lowercase()
         tracks.filter { t ->
-            if (searchQuery.isBlank()) true
+            if (q.isEmpty()) true
             else {
-                val q = searchQuery.trim().lowercase()
                 t.title.lowercase().contains(q) ||
                     artistNames[t.artistId].orEmpty().lowercase().contains(q) ||
                     albumNames[t.albumId].orEmpty().lowercase().contains(q) ||
@@ -150,43 +166,61 @@ fun LibraryHubScreen(
     }
 
     val favoriteTracks = remember(filteredTracks) { filteredTracks.filter { it.isFavorite } }
-    val filteredAlbums = remember(albums, searchQuery, artistNames) {
+
+    val filteredAlbums = remember(albums, activeQuery, artistNames) {
+        val q = activeQuery.trim()
         albums.filter {
-            searchQuery.isBlank() ||
-                it.title.contains(searchQuery, ignoreCase = true) ||
-                artistNames[it.artistId].orEmpty().contains(searchQuery, ignoreCase = true)
+            q.isEmpty() ||
+                it.title.contains(q, ignoreCase = true) ||
+                artistNames[it.artistId].orEmpty().contains(q, ignoreCase = true)
         }.sortedBy { it.title.lowercase() }
     }
-    val filteredArtists = remember(artists, searchQuery) {
-        artists.filter {
-            searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true)
+
+    val filteredArtists = remember(artists, tracks, activeQuery) {
+        val q = activeQuery.trim()
+        val trackArtistIds = tracks.map { it.artistId }.toSet()
+        artists.filter { artist ->
+            (artist.id in trackArtistIds || artist.trackCount > 0) &&
+                (q.isEmpty() || artist.name.contains(q, ignoreCase = true))
         }.sortedBy { it.name.lowercase() }
     }
-    val albumArtists = remember(albums, artistsById, tracks, searchQuery) {
-        val trackCountsByAlbumArtist = tracks.groupBy { t ->
-            albums.firstOrNull { it.id == t.albumId }?.artistId ?: t.artistId
-        }.mapValues { it.value.size }
+
+    // Album Artists strictly reflect AlbumEntity.artistId (populated from METADATA_KEY_ALBUMARTIST)
+    val albumArtists = remember(albums, artistsById, tracksByAlbumId, activeQuery) {
+        val q = activeQuery.trim()
         albums
             .groupBy { it.artistId }
             .mapNotNull { (artistId, artistAlbums) ->
                 val artist = artistsById[artistId] ?: return@mapNotNull null
-                if (searchQuery.isNotBlank() && !artist.name.contains(searchQuery, ignoreCase = true)) {
+                if (q.isNotEmpty() && !artist.name.contains(q, ignoreCase = true)) {
                     return@mapNotNull null
                 }
-                Triple(
-                    artist,
-                    artistAlbums.size,
-                    trackCountsByAlbumArtist[artistId] ?: artistAlbums.sumOf { it.trackCount },
-                )
+                val albumTrackTotal = artistAlbums.sumOf { al ->
+                    tracksByAlbumId[al.id]?.size ?: al.trackCount
+                }
+                Triple(artist, artistAlbums.size, albumTrackTotal)
             }
             .sortedBy { it.first.name.lowercase() }
     }
-    val genresList = remember(filteredTracks) {
-        filteredTracks
+
+    val genresList = remember(tracks, activeQuery) {
+        val q = activeQuery.trim()
+        tracks
             .groupBy { it.genre.ifBlank { "Uncategorized" } }
+            .filter { (genre, _) -> q.isEmpty() || genre.contains(q, ignoreCase = true) }
             .toSortedMap(String.CASE_INSENSITIVE_ORDER)
             .entries
             .toList()
+    }
+
+    val filteredFolders = remember(folders, activeQuery) {
+        val q = activeQuery.trim()
+        folders.filter { q.isEmpty() || it.displayName.contains(q, ignoreCase = true) }
+    }
+
+    val filteredPlaylists = remember(playlists, activeQuery) {
+        val q = activeQuery.trim()
+        playlists.filter { q.isEmpty() || it.name.contains(q, ignoreCase = true) }
     }
 
     val activeListTracks = if (selectedTab == LibraryTab.FAVORITES) favoriteTracks else filteredTracks
@@ -232,11 +266,21 @@ fun LibraryHubScreen(
         LibraryTab.ARTISTS -> filteredArtists.size
         LibraryTab.ALBUM_ARTISTS -> albumArtists.size
         LibraryTab.GENRES -> genresList.size
-        LibraryTab.FOLDERS -> folders.size + 1
-        LibraryTab.PLAYLISTS -> playlists.size
+        LibraryTab.FOLDERS -> filteredFolders.size + 1
+        LibraryTab.PLAYLISTS -> filteredPlaylists.size
     }
 
     val showFastScroller = currentItemCount >= 8 && selectedTab != LibraryTab.FOLDERS && selectedTab != LibraryTab.PLAYLISTS
+
+    val launchShuffle: (List<TrackEntity>) -> Unit = { queue ->
+        if (queue.isNotEmpty()) {
+            if (onShuffleTracks != null) {
+                onShuffleTracks(queue)
+            } else {
+                onPlayTracks(queue.shuffled(), 0)
+            }
+        }
+    }
 
     Column(modifier = modifier.fillMaxSize()) {
         // 8-Tab Filter Strip (includes Album Artists)
@@ -272,20 +316,6 @@ fun LibraryHubScreen(
         }
         HorizontalDivider(thickness = 1.dp, color = colors.divider)
 
-        // Optional Instant Global Search Bar
-        if (showSearchBar) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = onSearchQueryChange,
-                placeholder = { Text(stringResource(R.string.search_hint)) },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
-            HorizontalDivider(thickness = 1.dp, color = colors.divider)
-        }
-
         // First-Run Setup Empty State (when library has zero tracks)
         if (tracks.isEmpty() && selectedTab != LibraryTab.FOLDERS && selectedTab != LibraryTab.PLAYLISTS) {
             FirstRunSetupView(
@@ -296,8 +326,42 @@ fun LibraryHubScreen(
             return@Column
         }
 
-        // Sort Control Strip for Track Lists
-        if (selectedTab == LibraryTab.TRACKS || selectedTab == LibraryTab.FAVORITES) {
+        // Per-Section Search Bar (always visible inside each section when library has items, or when toggled)
+        if (showSearchBar || tracks.isNotEmpty() || folders.isNotEmpty() || playlists.isNotEmpty()) {
+            OutlinedTextField(
+                value = activeQuery,
+                onValueChange = updateSectionQuery,
+                placeholder = { Text(sectionSearchHint(selectedTab)) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Search,
+                        contentDescription = null,
+                        tint = colors.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = if (activeQuery.isNotEmpty()) {
+                    {
+                        Icon(
+                            imageVector = Icons.Outlined.Clear,
+                            contentDescription = stringResource(R.string.cd_clear_search),
+                            tint = colors.onSurfaceVariant,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { updateSectionQuery("") },
+                        )
+                    }
+                } else null,
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+        }
+
+        // Section Action Strip: Shuffle All / Albums / Artists / Album Artists / Genres / Favorites + Sort / Rescan
+        if (selectedTab != LibraryTab.FOLDERS && selectedTab != LibraryTab.PLAYLISTS) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -306,36 +370,146 @@ fun LibraryHubScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable {
-                        val all = TrackSortOption.entries
-                        sortOption = all[(sortOption.ordinal + 1) % all.size]
-                    },
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Outlined.Sort,
-                        contentDescription = stringResource(R.string.cd_sort_tracks),
-                        tint = colors.signalAmber,
-                        modifier = Modifier.size(16.dp),
+                // Left: Shuffle control tailored to the active section
+                val (shuffleLabelRes, shuffleAction, shuffleEnabled) = when (selectedTab) {
+                    LibraryTab.TRACKS -> Triple(
+                        R.string.action_shuffle_all,
+                        { launchShuffle(filteredTracks.shuffled()) },
+                        filteredTracks.isNotEmpty(),
                     )
-                    Text(
-                        text = stringResource(R.string.sort_label_format, sortLabel(sortOption)),
-                        style = mono.monoSm,
-                        color = colors.onSurface,
+                    LibraryTab.FAVORITES -> Triple(
+                        R.string.action_shuffle_favorites,
+                        { launchShuffle(favoriteTracks.shuffled()) },
+                        favoriteTracks.isNotEmpty(),
                     )
+                    LibraryTab.ALBUMS -> Triple(
+                        R.string.action_shuffle_albums,
+                        {
+                            // True album shuffle: shuffle album order, keep tracks inside each album ordered
+                            val queue = filteredAlbums.shuffled().flatMap { al ->
+                                tracksByAlbumId[al.id].orEmpty().sortedWith(
+                                    compareBy<TrackEntity> { it.discNumber ?: 1 }
+                                        .thenBy { it.trackNumber ?: Int.MAX_VALUE }
+                                        .thenBy { it.title.lowercase() },
+                                )
+                            }
+                            launchShuffle(queue)
+                        },
+                        filteredAlbums.isNotEmpty(),
+                    )
+                    LibraryTab.ARTISTS -> Triple(
+                        R.string.action_shuffle_artists,
+                        {
+                            val queue = filteredArtists.shuffled().flatMap { ar ->
+                                tracks.filter { it.artistId == ar.id }.shuffled()
+                            }
+                            launchShuffle(queue)
+                        },
+                        filteredArtists.isNotEmpty(),
+                    )
+                    LibraryTab.ALBUM_ARTISTS -> Triple(
+                        R.string.action_shuffle_album_artists,
+                        {
+                            val queue = albumArtists.shuffled().flatMap { (ar, _, _) ->
+                                val artistAlbums = albums.filter { it.artistId == ar.id }.shuffled()
+                                artistAlbums.flatMap { al ->
+                                    tracksByAlbumId[al.id].orEmpty().sortedWith(
+                                        compareBy<TrackEntity> { it.discNumber ?: 1 }
+                                            .thenBy { it.trackNumber ?: Int.MAX_VALUE },
+                                    )
+                                }
+                            }
+                            launchShuffle(queue)
+                        },
+                        albumArtists.isNotEmpty(),
+                    )
+                    LibraryTab.GENRES -> Triple(
+                        R.string.action_shuffle_genres,
+                        {
+                            val queue = genresList.shuffled().flatMap { (_, gt) -> gt.shuffled() }
+                            launchShuffle(queue)
+                        },
+                        genresList.isNotEmpty(),
+                    )
+                    else -> Triple(R.string.action_shuffle_all, {}, false)
                 }
-                Text(
-                    text = if (sortAscending) {
-                        stringResource(R.string.sort_asc)
-                    } else {
-                        stringResource(R.string.sort_desc)
-                    },
-                    style = mono.monoSm,
-                    color = colors.signalAmber,
-                    modifier = Modifier.clickable { sortAscending = !sortAscending },
-                )
+
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = if (shuffleEnabled) colors.signalAmber else colors.surfaceElevated,
+                    modifier = Modifier.clickable(enabled = shuffleEnabled, onClick = shuffleAction),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Shuffle,
+                            contentDescription = null,
+                            tint = if (shuffleEnabled) colors.onControlActive else colors.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = stringResource(shuffleLabelRes),
+                            style = mono.monoSm,
+                            color = if (shuffleEnabled) colors.onControlActive else colors.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                // Right: Sort controls (Tracks/Favorites) or Rescan (Album Artists)
+                if (selectedTab == LibraryTab.TRACKS || selectedTab == LibraryTab.FAVORITES) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable {
+                                val all = TrackSortOption.entries
+                                sortOption = all[(sortOption.ordinal + 1) % all.size]
+                            },
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Outlined.Sort,
+                                contentDescription = stringResource(R.string.cd_sort_tracks),
+                                tint = colors.signalAmber,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = sortLabel(sortOption),
+                                style = mono.monoSm,
+                                color = colors.onSurface,
+                            )
+                        }
+                        Text(
+                            text = if (sortAscending) "↑" else "↓",
+                            style = mono.monoSm,
+                            color = colors.signalAmber,
+                            modifier = Modifier.clickable { sortAscending = !sortAscending },
+                        )
+                    }
+                } else if (selectedTab == LibraryTab.ALBUM_ARTISTS && onRescanFolders != null && folders.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.clickable(enabled = !isScanning, onClick = onRescanFolders),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = stringResource(R.string.action_rescan),
+                            tint = colors.phosphorMint,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.action_rescan),
+                            style = mono.monoSm,
+                            color = colors.phosphorMint,
+                        )
+                    }
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.divider)
         }
@@ -380,56 +554,69 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.ALBUMS -> {
-                        items(filteredAlbums, key = { it.id }) { album ->
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = colors.surfaceElevated,
-                                border = BorderStroke(1.dp, colors.divider),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenAlbum(album) },
-                            ) {
-                                Row(
+                        if (filteredAlbums.isEmpty()) {
+                            item {
+                                Text(
+                                    text = stringResource(R.string.library_empty_tab),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            items(filteredAlbums, key = { it.id }) { album ->
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = colors.surfaceElevated,
+                                    border = BorderStroke(1.dp, colors.divider),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .clickable { onOpenAlbum(album) },
                                 ) {
-                                    ArtworkThumbnail(
-                                        artUri = album.artUri ?: tracks.firstOrNull {
-                                            it.albumId == album.id && !it.artUri.isNullOrBlank()
-                                        }?.artUri,
-                                        size = 48.dp,
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = album.title,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = colors.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        ArtworkThumbnail(
+                                            artUri = album.artUri ?: tracksByAlbumId[album.id]?.firstOrNull {
+                                                !it.artUri.isNullOrBlank()
+                                            }?.artUri,
+                                            size = 48.dp,
                                         )
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = album.title,
+                                                style = MaterialTheme.typography.titleMedium,
+                                                color = colors.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                text = artistNames[album.artistId].orEmpty(),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = colors.onSurfaceVariant,
+                                            )
+                                        }
                                         Text(
-                                            text = artistNames[album.artistId].orEmpty(),
-                                            style = MaterialTheme.typography.bodySmall,
+                                            text = stringResource(
+                                                R.string.count_tracks_format,
+                                                tracksByAlbumId[album.id]?.size ?: album.trackCount,
+                                            ),
+                                            style = mono.monoSm,
                                             color = colors.onSurfaceVariant,
                                         )
-                                    }
-                                    Text(
-                                        text = stringResource(R.string.count_tracks_format, album.trackCount),
-                                        style = mono.monoSm,
-                                        color = colors.onSurfaceVariant,
-                                    )
-                                    if (onOpenAlbumMenu != null) {
-                                        Icon(
-                                            imageVector = Icons.Outlined.MoreVert,
-                                            contentDescription = stringResource(R.string.cd_album_options),
-                                            tint = colors.onSurfaceVariant,
-                                            modifier = Modifier
-                                                .size(20.dp)
-                                                .clickable { onOpenAlbumMenu(album) },
-                                        )
+                                        if (onOpenAlbumMenu != null) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.MoreVert,
+                                                contentDescription = stringResource(R.string.cd_album_options),
+                                                tint = colors.onSurfaceVariant,
+                                                modifier = Modifier
+                                                    .size(20.dp)
+                                                    .clickable { onOpenAlbumMenu(album) },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -437,33 +624,49 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.ARTISTS -> {
-                        items(filteredArtists, key = { it.id }) { artist ->
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = colors.surfaceElevated,
-                                border = BorderStroke(1.dp, colors.divider),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenArtist(artist) },
-                            ) {
-                                Row(
+                        if (filteredArtists.isEmpty()) {
+                            item {
+                                Text(
+                                    text = stringResource(R.string.library_empty_tab),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            items(filteredArtists, key = { it.id }) { artist ->
+                                val liveTrackCount = tracks.count { it.artistId == artist.id }
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = colors.surfaceElevated,
+                                    border = BorderStroke(1.dp, colors.divider),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                        .clickable { onOpenArtist(artist) },
                                 ) {
-                                    Text(
-                                        text = artist.name,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = colors.onSurface,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.count_tracks_format, artist.trackCount),
-                                        style = mono.monoSm,
-                                        color = colors.onSurfaceVariant,
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = artist.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = stringResource(
+                                                R.string.count_tracks_format,
+                                                liveTrackCount.takeIf { it > 0 } ?: artist.trackCount,
+                                            ),
+                                            style = mono.monoSm,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -519,31 +722,41 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.GENRES -> {
-                        items(genresList, key = { it.key }) { (genre, genreTracks) ->
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = colors.surfaceElevated,
-                                border = BorderStroke(1.dp, colors.divider),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { onOpenGenre(genre) },
-                            ) {
-                                Row(
+                        if (genresList.isEmpty()) {
+                            item {
+                                Text(
+                                    text = stringResource(R.string.library_empty_tab),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            items(genresList, key = { it.key }) { (genre, genreTracks) ->
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = colors.surfaceElevated,
+                                    border = BorderStroke(1.dp, colors.divider),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                        .clickable { onOpenGenre(genre) },
                                 ) {
-                                    Text(
-                                        text = genre,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = colors.onSurface,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.count_tracks_format, genreTracks.size),
-                                        style = mono.monoSm,
-                                        color = colors.onSurfaceVariant,
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = genre,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.onSurface,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.count_tracks_format, genreTracks.size),
+                                            style = mono.monoSm,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -551,28 +764,43 @@ fun LibraryHubScreen(
 
                     LibraryTab.FOLDERS -> {
                         item {
-                            Button(
-                                onClick = onAddMusicFolder,
-                                enabled = !isScanning,
-                                shape = RoundedCornerShape(4.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.signalAmber,
-                                    contentColor = colors.onControlActive,
-                                ),
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (isScanning) {
-                                        stringResource(R.string.action_scanning_folder)
-                                    } else {
-                                        stringResource(R.string.action_add_music_folder)
-                                    },
-                                )
+                                Button(
+                                    onClick = onAddMusicFolder,
+                                    enabled = !isScanning,
+                                    shape = RoundedCornerShape(4.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.signalAmber,
+                                        contentColor = colors.onControlActive,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Outlined.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isScanning) {
+                                            stringResource(R.string.action_scanning_folder)
+                                        } else {
+                                            stringResource(R.string.action_add_music_folder)
+                                        },
+                                        maxLines = 1,
+                                    )
+                                }
+                                if (onRescanFolders != null && folders.isNotEmpty()) {
+                                    OutlinedButton(
+                                        onClick = onRescanFolders,
+                                        enabled = !isScanning,
+                                        shape = RoundedCornerShape(4.dp),
+                                    ) {
+                                        Icon(Icons.Outlined.Refresh, contentDescription = stringResource(R.string.action_rescan_all), modifier = Modifier.size(18.dp))
+                                    }
+                                }
                             }
                         }
-                        items(folders, key = { it.id }) { folder ->
+                        items(filteredFolders, key = { it.id }) { folder ->
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
                                 color = colors.surfaceElevated,
@@ -602,7 +830,7 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.PLAYLISTS -> {
-                        if (playlists.isEmpty()) {
+                        if (filteredPlaylists.isEmpty()) {
                             item {
                                 Text(
                                     text = stringResource(R.string.playlists_empty_message),
@@ -611,7 +839,7 @@ fun LibraryHubScreen(
                                 )
                             }
                         } else {
-                            items(playlists, key = { it.id }) { playlist ->
+                            items(filteredPlaylists, key = { it.id }) { playlist ->
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = colors.surfaceElevated,
@@ -701,7 +929,6 @@ private fun FastScrollRail(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Floating Signal Amber indicator bubble while scrubbing
         val bubbleText = activeBubble
         if (bubbleText != null) {
             Surface(
@@ -1015,6 +1242,18 @@ private fun tabLabel(tab: LibraryTab): String = when (tab) {
     LibraryTab.FOLDERS -> stringResource(R.string.filter_folders)
     LibraryTab.FAVORITES -> stringResource(R.string.filter_favorites)
     LibraryTab.PLAYLISTS -> stringResource(R.string.filter_playlists)
+}
+
+@Composable
+private fun sectionSearchHint(tab: LibraryTab): String = when (tab) {
+    LibraryTab.TRACKS -> stringResource(R.string.search_tracks_hint)
+    LibraryTab.ALBUMS -> stringResource(R.string.search_albums_hint)
+    LibraryTab.ARTISTS -> stringResource(R.string.search_artists_hint)
+    LibraryTab.ALBUM_ARTISTS -> stringResource(R.string.search_album_artists_hint)
+    LibraryTab.GENRES -> stringResource(R.string.search_genres_hint)
+    LibraryTab.FOLDERS -> stringResource(R.string.search_folders_hint)
+    LibraryTab.FAVORITES -> stringResource(R.string.search_favorites_hint)
+    LibraryTab.PLAYLISTS -> stringResource(R.string.search_playlists_hint)
 }
 
 @Composable

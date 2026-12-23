@@ -99,10 +99,10 @@ import com.vibeplay.app.ui.theme.AuraHiFiTheme
 import com.vibeplay.app.ui.theme.AuraThemeVariant
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
-import com.vibeplay.core.audio.OutputTransportMode
 import com.vibeplay.core.audio.OutputType
 import com.vibeplay.core.audio.ReplayGainMode
 import com.vibeplay.core.database.entity.PlaylistEntity
+import com.vibeplay.core.model.OutputTransportMode
 import com.vibeplay.core.model.RepeatMode
 import com.vibeplay.core.model.SmartPlaylistQuery
 import kotlinx.coroutines.Dispatchers
@@ -682,10 +682,14 @@ private fun TactileInstrumentShell(
                     is LibraryDetailDestination.Artist -> {
                         val artist = artistsById[activeDetail.artistId]
                         if (artist != null) {
+                            val artistTracks = tracks.filter { track ->
+                                track.artistId == artist.id || albumsById[track.albumId]?.artistId == artist.id
+                            }
+                            val artistAlbumIds = artistTracks.map { it.albumId }.toSet()
                             ArtistDetailScreen(
                                 artist = artist,
-                                artistAlbums = albums.filter { it.artistId == artist.id },
-                                artistTracks = tracks.filter { it.artistId == artist.id },
+                                artistAlbums = albums.filter { it.artistId == artist.id || it.id in artistAlbumIds },
+                                artistTracks = artistTracks,
                                 currentTrackId = queueState.currentTrackId,
                                 onBack = { detailStack = detailStack.dropLast(1) },
                                 onOpenAlbum = { albumId ->
@@ -735,8 +739,14 @@ private fun TactileInstrumentShell(
                         var playlistTracks by remember(activeDetail.playlistId) {
                             mutableStateOf<List<TrackEntity>>(emptyList())
                         }
-                        LaunchedEffect(activeDetail.playlistId, tracks.size) {
-                            playlistTracks = withContext(Dispatchers.IO) {
+                        var isManualPlaylist by remember(activeDetail.playlistId) {
+                            mutableStateOf(false)
+                        }
+                        var playlistReloadNonce by remember(activeDetail.playlistId) {
+                            mutableIntStateOf(0)
+                        }
+                        LaunchedEffect(activeDetail.playlistId, tracks.size, playlistReloadNonce) {
+                            val (manual, loaded) = withContext(Dispatchers.IO) {
                                 val meta = appGraph.database.playlistDao().getPlaylistById(activeDetail.playlistId)
                                 if (meta != null && meta.isSmart && !meta.ruleJson.isNullOrBlank()) {
                                     val decoded = runCatching {
@@ -746,12 +756,14 @@ private fun TactileInstrumentShell(
                                         val ids = appGraph.smartPlaylistEngine.execute(decoded)
                                         if (ids.isNotEmpty()) {
                                             val map = libraryDao.getTracksByIds(ids).associateBy { it.id }
-                                            return@withContext ids.mapNotNull { map[it] }
+                                            return@withContext false to ids.mapNotNull { map[it] }
                                         }
                                     }
                                 }
-                                appGraph.database.playlistDao().getPlaylistTracksOnce(activeDetail.playlistId)
+                                (meta?.isSmart == false) to appGraph.database.playlistDao().getPlaylistTracksOnce(activeDetail.playlistId)
                             }
+                            isManualPlaylist = manual
+                            playlistTracks = loaded
                         }
                         TrackCollectionDetailScreen(
                             headingLabel = stringResource(R.string.detail_playlist_label),
@@ -769,6 +781,19 @@ private fun TactileInstrumentShell(
                                 }
                             },
                             onOpenTrackMenu = { activeActionTrack = it },
+                            editableOrder = isManualPlaylist,
+                            onReorderTrack = { fromIdx, toIdx ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    appGraph.playlistManager.reorderPlaylistTrack(activeDetail.playlistId, fromIdx, toIdx)
+                                    withContext(Dispatchers.Main) { playlistReloadNonce++ }
+                                }
+                            },
+                            onRemoveTrack = { idx ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    appGraph.playlistManager.removeTrackAt(activeDetail.playlistId, idx)
+                                    withContext(Dispatchers.Main) { playlistReloadNonce++ }
+                                }
+                            },
                             modifier = contentModifier,
                         )
                     }
@@ -786,7 +811,27 @@ private fun TactileInstrumentShell(
                         showSearchBar = showSearchBar,
                         onSearchQueryChange = { searchQuery = it },
                         onAddMusicFolder = { folderPickerLauncher.launch(null) },
+                        onRescanFolders = {
+                            coroutineScope.launch {
+                                val count = appGraph.safLibraryScanner.rescanAllFolders()
+                                snackbarHostState.showSnackbar(
+                                    context.getString(R.string.status_rescan_done, count),
+                                )
+                            }
+                        },
                         onPlayTracks = { list, idx -> playCollection(list, idx, false) },
+                        onShuffleTracks = { queue ->
+                            if (queue.isNotEmpty()) {
+                                val ids = queue.map { it.id }
+                                coroutineScope.launch {
+                                    // Preserve the caller's pre-shuffled grouping (e.g. album/artist shuffle order)
+                                    appGraph.queueManager.setQueue(ids, 0)
+                                    appGraph.audioEngine.setShuffleEnabled(false)
+                                    appGraph.playTrackById(ids.first(), ids, 0, autoPlay = true)
+                                    showNowPlaying = true
+                                }
+                            }
+                        },
                         onToggleFavorite = { track ->
                             coroutineScope.launch(Dispatchers.IO) {
                                 libraryDao.setFavorite(track.id, !track.isFavorite)
@@ -875,7 +920,9 @@ private fun TactileInstrumentShell(
                             }
                             runCatching { appGraph.database.playlistDao().insertPlaylistEntries(entries) }
                         }
-                        snackbarHostState.showSnackbar("Saved \"$name\" (${matched.size} tracks)")
+                        withContext(Dispatchers.Main) {
+                            snackbarHostState.showSnackbar("Saved \"$name\" (${matched.size} tracks)")
+                        }
                     }
                 },
                 onSaveGeminiConfig = { apiKey, optIn ->
@@ -985,18 +1032,23 @@ private fun TactileInstrumentShell(
                     coroutineScope.launch(Dispatchers.IO) {
                         appGraph.wrappedRepository.seedSampleHistoryForExistingTracks()
                         if (showWrapped) {
-                            wrappedReport = appGraph.wrappedRepository.generateReport(
+                            val updated = appGraph.wrappedRepository.generateReport(
                                 wrappedTimeframe,
                                 wrappedCustomStart,
                                 wrappedCustomEnd,
                             )
+                            withContext(Dispatchers.Main) {
+                                wrappedReport = updated
+                            }
                         }
                     }
                 },
                 onClearPlayHistory = {
                     coroutineScope.launch(Dispatchers.IO) {
                         appGraph.wrappedRepository.clearAllHistory()
-                        wrappedReport = WrappedReport(wrappedTimeframe, 0L, 0L)
+                        withContext(Dispatchers.Main) {
+                            wrappedReport = WrappedReport(wrappedTimeframe, 0L, 0L)
+                        }
                     }
                 },
                 modifier = contentModifier,
@@ -1070,6 +1122,16 @@ private fun TactileInstrumentShell(
                 val targetId = queueState.trackIds.getOrNull(idx) ?: return@NowPlayingScreen
                 coroutineScope.launch {
                     appGraph.playTrackById(targetId, queueState.trackIds, idx, autoPlay = true)
+                }
+            },
+            onReorderQueue = { fromIdx, toIdx ->
+                coroutineScope.launch {
+                    appGraph.queueManager.reorder(fromIdx, toIdx)
+                }
+            },
+            onRemoveFromQueue = { idx ->
+                coroutineScope.launch {
+                    appGraph.queueManager.removeAt(idx)
                 }
             },
             onClearQueue = {

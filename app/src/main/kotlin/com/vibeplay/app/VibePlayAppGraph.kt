@@ -140,7 +140,10 @@ class VibePlayAppGraph private constructor(context: Context) {
                 appContext,
                 com.vibeplay.app.service.VibePlayMediaLibraryService::class.java,
             )
-            androidx.core.content.ContextCompat.startForegroundService(appContext, intent)
+            // Use startService (not startForegroundService) so Android 12–15 does not kill
+            // the app with ForegroundServiceDidNotStartInTimeException when idle at launch.
+            // Media3 automatically promotes the service to foreground when playback begins.
+            appContext.startService(intent)
         }
     }
 

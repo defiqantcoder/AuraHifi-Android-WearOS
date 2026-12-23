@@ -8,6 +8,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.BaseAudioProcessor
 import androidx.media3.common.util.UnstableApi
@@ -49,7 +50,11 @@ enum class ReplayGainMode {
 internal class VibePlayPcmBridgeProcessor(
     private val activeDspAddons: () -> List<AudioDspAddon>,
     private val replayGainLinear: () -> Float,
-    private val directUsbSessionProvider: () -> ActiveUsbDirectSession?,
+    private val isDirectUsbfsEnabled: () -> Boolean,
+    private val directUsbSessionProvider: () -> DirectUsbSession?,
+    private val directUsbWriter: (handle: Long, data: ByteArray, length: Int) -> Int = { handle, data, length ->
+        NativeUac2Bridge.writePcm(handle, data, length)
+    },
 ) : BaseAudioProcessor() {
 
     private var scratchFloats = FloatArray(0)
@@ -68,7 +73,7 @@ internal class VibePlayPcmBridgeProcessor(
 
         val addons = activeDspAddons().filter { it.isEnabled }
         val gain = replayGainLinear()
-        val directSession = directUsbSessionProvider()
+        val directSession = if (isDirectUsbfsEnabled()) directUsbSessionProvider() else null
         val needsProcessing = addons.isNotEmpty() || kotlin.math.abs(gain - 1.0f) > 0.001f
 
         val outBuf = replaceOutputBuffer(remaining)
@@ -165,7 +170,7 @@ internal class VibePlayPcmBridgeProcessor(
                 targetBitDepth = directSession.bitDepth,
             )
             if (encodedBytes.second > 0) {
-                NativeUac2Bridge.writePcm(directSession.nativeSessionHandle, encodedBytes.first, encodedBytes.second)
+                directUsbWriter(directSession.nativeSessionHandle, encodedBytes.first, encodedBytes.second)
             }
             // Keep system AudioTrack silent while direct USB DAC owns playback exclusively
             for (i in 0 until remaining) {
@@ -314,14 +319,23 @@ class VibePlayAudioEngine(
     @Volatile private var replayGainMode: ReplayGainMode = ReplayGainMode.OFF
     @Volatile private var crossfadeDurationSec: Int = 0
     @Volatile private var currentTrack: Track? = null
+    @Volatile private var pendingNextTrack: Track? = null
+    @Volatile private var observedFormatSampleRateHz: Int? = null
+    @Volatile private var observedFormatBitDepth: Int? = null
+
+    private var crossfadePlayer: ExoPlayer? = null
+    @Volatile private var activeCrossfadeTrackId: String? = null
+    @Volatile private var handoffTrackId: String? = null
+    @Volatile private var handoffPositionMs: Long = 0L
 
     private val pcmBridgeProcessor = VibePlayPcmBridgeProcessor(
         activeDspAddons = { dspAddons.toList() },
         replayGainLinear = { computeReplayGainLinear() },
+        isDirectUsbfsEnabled = { exclusiveModeEnabled && experimentalDirectUsbfsEnabled },
         directUsbSessionProvider = {
-            // Keep feeding the direct UAC2 ring buffer even when DSP is enabled so
-            // PEQ/BS2B/SOFA HRTF work on USB-C DACs (SignalPath reports DSP_PROCESSED honestly).
-            if (exclusiveModeEnabled) {
+            // Only tap PCM into direct UAC2 when BOTH exclusiveModeEnabled and
+            // experimentalDirectUsbfsEnabled are active AND a live direct USB session exists.
+            if (exclusiveModeEnabled && experimentalDirectUsbfsEnabled) {
                 dacMonitor.currentDirectSession()
             } else {
                 null
@@ -382,6 +396,43 @@ class VibePlayAudioEngine(
                     }
                     refreshSignalPath()
                 }
+
+                override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                    // Reset cached format on gapless/queue transitions so routing aligns with the new track.
+                    observedFormatSampleRateHz = null
+                    observedFormatBitDepth = null
+                    reconcileHardwareRouting()
+                    refreshSignalPath()
+                }
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    var detectedRate: Int? = null
+                    var detectedBits: Int? = null
+                    for (group in tracks.groups) {
+                        if (group.type != C.TRACK_TYPE_AUDIO || !group.isSelected) continue
+                        for (i in 0 until group.length) {
+                            if (!group.isTrackSelected(i)) continue
+                            val fmt = group.getTrackFormat(i)
+                            if (fmt.sampleRate > 0) detectedRate = fmt.sampleRate
+                            detectedBits = when (fmt.pcmEncoding) {
+                                C.ENCODING_PCM_16BIT -> 16
+                                C.ENCODING_PCM_24BIT, C.ENCODING_PCM_24BIT_BIG_ENDIAN -> 24
+                                C.ENCODING_PCM_32BIT, C.ENCODING_PCM_32BIT_BIG_ENDIAN, C.ENCODING_PCM_FLOAT -> 32
+                                else -> null
+                            }
+                            break
+                        }
+                        if (detectedRate != null || detectedBits != null) break
+                    }
+                    val changed = (detectedRate != null && detectedRate != observedFormatSampleRateHz) ||
+                        (detectedBits != null && detectedBits != observedFormatBitDepth)
+                    if (detectedRate != null) observedFormatSampleRateHz = detectedRate
+                    if (detectedBits != null) observedFormatBitDepth = detectedBits
+                    if (changed) {
+                        reconcileHardwareRouting()
+                        refreshSignalPath()
+                    }
+                }
             },
         )
 
@@ -411,6 +462,10 @@ class VibePlayAudioEngine(
 
     fun setCrossfadeSeconds(seconds: Int) {
         crossfadeDurationSec = seconds.coerceIn(0, 12)
+        if (crossfadeDurationSec == 0) {
+            stopCrossfadeOverlap()
+            player.volume = 1.0f
+        }
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -439,7 +494,14 @@ class VibePlayAudioEngine(
      * Loads a rich [Track] with exact codec/sampleRate/bitDepth/ReplayGain metadata.
      */
     suspend fun loadTrack(track: Track, autoPlay: Boolean = true) {
+        val resumeOverlapPos = if (handoffTrackId == track.id) handoffPositionMs else 0L
+        handoffTrackId = null
+        handoffPositionMs = 0L
+        stopCrossfadeOverlap()
+
         currentTrack = track
+        observedFormatSampleRateHz = null
+        observedFormatBitDepth = null
         reconcileHardwareRouting()
         val metadataBuilder = androidx.media3.common.MediaMetadata.Builder()
             .setTitle(track.title)
@@ -455,7 +517,8 @@ class VibePlayAudioEngine(
             .setUri(Uri.parse(track.uri))
             .setMediaMetadata(metadataBuilder.build())
             .build()
-        player.setMediaItem(mediaItem)
+        player.volume = 1.0f
+        player.setMediaItem(mediaItem, resumeOverlapPos)
         player.prepare()
         if (autoPlay) {
             player.play()
@@ -491,9 +554,11 @@ class VibePlayAudioEngine(
     }
 
     /**
-     * Queues the next track into ExoPlayer for true gapless playback transitions.
+     * Queues the next track into ExoPlayer for true gapless playback transitions
+     * and caches it for dual-track overlap crossfading when bit-perfect lock is inactive.
      */
     fun prepareGaplessNext(nextTrack: Track) {
+        pendingNextTrack = nextTrack
         val item = MediaItem.Builder()
             .setMediaId(nextTrack.id)
             .setUri(Uri.parse(nextTrack.uri))
@@ -510,10 +575,14 @@ class VibePlayAudioEngine(
     }
 
     override fun pause() {
+        stopCrossfadeOverlap()
+        player.volume = 1.0f
         player.pause()
     }
 
     override fun seekTo(positionMs: Long) {
+        stopCrossfadeOverlap()
+        player.volume = 1.0f
         player.seekTo(positionMs.coerceAtLeast(0L))
         _positionMs.value = positionMs.coerceAtLeast(0L)
     }
@@ -553,6 +622,8 @@ class VibePlayAudioEngine(
     fun isExperimentalDirectUsbfsEnabled(): Boolean = experimentalDirectUsbfsEnabled
 
     fun onHardwareDisconnected() {
+        stopCrossfadeOverlap()
+        player.volume = 1.0f
         player.pause()
         dacMonitor.closeDirectUsbSession()
         android14BitPerfectActive = false
@@ -562,9 +633,38 @@ class VibePlayAudioEngine(
     override fun release() {
         telemetryJob?.cancel()
         scope.cancel()
+        stopCrossfadeOverlap()
+        crossfadePlayer?.release()
+        crossfadePlayer = null
         spatialDspAddon.release()
         dacMonitor.stopMonitoring()
         player.release()
+    }
+
+    private fun isCrossfadeOverlapPermitted(): Boolean =
+        crossfadeDurationSec > 0 &&
+            !android14BitPerfectActive &&
+            !(exclusiveModeEnabled && experimentalDirectUsbfsEnabled && dacMonitor.currentDirectSession() != null)
+
+    private fun ensureCrossfadePlayer(): ExoPlayer {
+        crossfadePlayer?.let { return it }
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        return ExoPlayer.Builder(appContext)
+            .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ false)
+            .build()
+            .also { crossfadePlayer = it }
+    }
+
+    private fun stopCrossfadeOverlap() {
+        activeCrossfadeTrackId = null
+        crossfadePlayer?.let { cf ->
+            cf.stop()
+            cf.clearMediaItems()
+            cf.volume = 0f
+        }
     }
 
     private fun hasAnyDspActive(): Boolean =
@@ -595,13 +695,12 @@ class VibePlayAudioEngine(
     private fun reconcileHardwareRouting() {
         val active = dacMonitor.activeDevice.value
         val track = currentTrack
-        val targetRate = track?.sampleRateHz ?: 48_000
-        val targetBits = track?.bitDepth ?: 24
+        val targetRate = observedFormatSampleRateHz ?: track?.sampleRateHz ?: 48_000
+        val targetBits = observedFormatBitDepth ?: track?.bitDepth ?: 24
         val dspActive = hasAnyDspActive()
 
-        // Keep an already-open direct USB DAC session alive across DSP toggles so
-        // enabling/bypassing spatial or EQ DSP transitions DIRECT_USB_BIT_PERFECT <-> DSP_PROCESSED
-        // cleanly without interrupting audio streaming.
+        // Teardown guard 1: when exclusive mode is disabled or output is not a USB DAC (including unplug),
+        // always close any direct USB session and clear Android 14 mixer state before AudioTrack resumes.
         if (!exclusiveModeEnabled || active?.type != OutputType.USB_DAC) {
             dacMonitor.closeDirectUsbSession()
             mixerConfigurator.clearPreferredMixer(active?.let { dacMonitor.findAudioDeviceInfo(it.id) })
@@ -609,9 +708,16 @@ class VibePlayAudioEngine(
             return
         }
 
+        // Teardown guard 2: whenever experimental direct usbfs is disabled, unconditionally close any
+        // lingering direct USB session first (even if DSP is active) so the USB interface is released
+        // and AudioTrack resumes normal non-zeroed output.
+        if (!experimentalDirectUsbfsEnabled && dacMonitor.currentDirectSession() != null) {
+            dacMonitor.closeDirectUsbSession()
+        }
+
         if (dspActive) {
-            // Drop Android 14 bit-perfect mixer lock when DSP is active; direct USB stays open
-            // and receives post-DSP PCM via VibePlayPcmBridgeProcessor.
+            // Drop Android 14 bit-perfect mixer lock when DSP is active; if experimentalDirectUsbfsEnabled
+            // is true, an existing live direct USB session stays open and receives post-DSP PCM.
             mixerConfigurator.clearPreferredMixer(dacMonitor.findAudioDeviceInfo(active.id))
             android14BitPerfectActive = false
             return
@@ -621,6 +727,7 @@ class VibePlayAudioEngine(
         val audioInfo = dacMonitor.findAudioDeviceInfo(active.id)
         val a14Ok = mixerConfigurator.tryEnableBitPerfect(audioInfo, targetRate, targetBits)
         if (a14Ok) {
+            // Ensure any prior direct USB session is closed before AudioTrack resumes on A14 mixer.
             dacMonitor.closeDirectUsbSession()
             android14BitPerfectActive = true
             return
@@ -637,7 +744,11 @@ class VibePlayAudioEngine(
 
     private fun refreshSignalPath() {
         val track = currentTrack
-        val directSession = dacMonitor.currentDirectSession()
+        val directSession = if (exclusiveModeEnabled && experimentalDirectUsbfsEnabled) {
+            dacMonitor.currentDirectSession()
+        } else {
+            null
+        }
         val uac2Telemetry = directSession?.let { NativeUac2Bridge.readTelemetry(it.nativeSessionHandle) }
 
         if (uac2Telemetry?.detached == true) {
@@ -648,8 +759,8 @@ class VibePlayAudioEngine(
         _signalPath.value = SignalPathEvaluator.evaluate(
             SignalPathEvaluator.EvaluationInput(
                 sourceCodec = track?.codec ?: "PCM",
-                sourceSampleRateHz = track?.sampleRateHz ?: 48_000,
-                sourceBitDepth = track?.bitDepth ?: 16,
+                sourceSampleRateHz = observedFormatSampleRateHz ?: track?.sampleRateHz ?: 48_000,
+                sourceBitDepth = observedFormatBitDepth ?: track?.bitDepth ?: 16,
                 activeDevice = dacMonitor.activeDevice.value,
                 exclusiveModeRequested = exclusiveModeEnabled,
                 directUsbSessionActive = directSession != null,
@@ -669,16 +780,49 @@ class VibePlayAudioEngine(
                 _positionMs.value = pos
                 if (dur > 0L) _durationMs.value = dur
 
-                // Optional smooth crossfade tail ramp when crossfadeDurationSec > 0
-                if (crossfadeDurationSec > 0 && dur > 0L && player.isPlaying) {
-                    val remainingMs = dur - pos
+                // Dual-track overlap crossfade (0–12s); falls back automatically to clean gapless
+                // handoff whenever Android 14 bit-perfect or direct usbfs is active.
+                var pollDelayMs = 500L
+                val nextTrack = pendingNextTrack
+                if (isCrossfadeOverlapPermitted() && nextTrack != null && dur > 0L && player.isPlaying) {
                     val fadeMs = crossfadeDurationSec * 1000L
-                    player.volume = if (remainingMs in 1..fadeMs) {
-                        (remainingMs.toFloat() / fadeMs.toFloat()).coerceIn(0.05f, 1.0f)
+                    val remainingMs = dur - pos
+                    if (remainingMs in 1..fadeMs) {
+                        pollDelayMs = 100L
+                        val cf = ensureCrossfadePlayer()
+                        if (activeCrossfadeTrackId != nextTrack.id) {
+                            activeCrossfadeTrackId = nextTrack.id
+                            cf.setMediaItem(
+                                MediaItem.Builder()
+                                    .setMediaId(nextTrack.id)
+                                    .setUri(Uri.parse(nextTrack.uri))
+                                    .build(),
+                            )
+                            cf.volume = 0f
+                            cf.prepare()
+                            cf.play()
+                        }
+                        val progress = (1f - (remainingMs.toFloat() / fadeMs.toFloat())).coerceIn(0f, 1f)
+                        player.volume = (1f - progress).coerceIn(0f, 1f)
+                        cf.volume = progress
+
+                        if (remainingMs <= 220L) {
+                            handoffTrackId = nextTrack.id
+                            handoffPositionMs = cf.currentPosition.coerceAtLeast(0L)
+                            stopCrossfadeOverlap()
+                            player.volume = 1.0f
+                            currentTrack?.id?.let(onTrackCompleted)
+                        }
                     } else {
-                        1.0f
+                        if (activeCrossfadeTrackId != null) {
+                            stopCrossfadeOverlap()
+                        }
+                        player.volume = 1.0f
                     }
                 } else {
+                    if (activeCrossfadeTrackId != null) {
+                        stopCrossfadeOverlap()
+                    }
                     player.volume = 1.0f
                 }
 
@@ -689,7 +833,7 @@ class VibePlayAudioEngine(
                 if (dacMonitor.currentDirectSession() != null) {
                     refreshSignalPath()
                 }
-                delay(500L)
+                delay(pollDelayMs)
             }
         }
     }

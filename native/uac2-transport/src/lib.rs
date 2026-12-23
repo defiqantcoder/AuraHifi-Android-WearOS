@@ -15,7 +15,7 @@ pub mod ring_buffer;
 pub mod usbfs;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -53,11 +53,11 @@ impl Default for SessionTelemetry {
 
 pub struct Uac2Session {
     pub handle: i64,
-    pub usb_fd: i32,
+    usb_fd: AtomicI32,
     pub sample_rate_hz: u32,
     pub bit_depth: u8,
     pub channels: u8,
-    pub volume_db: f32,
+    volume_db_bits: AtomicU32,
     pub control_interface: Option<u8>,
     pub streaming_interface: Option<u8>,
     pub active_alt_setting: u8,
@@ -66,7 +66,8 @@ pub struct Uac2Session {
     pub ring_buffer: Arc<LockFreeRingBuffer>,
     pub telemetry: Arc<SessionTelemetry>,
     running: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    closed: AtomicBool,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Uac2Session {
@@ -159,11 +160,11 @@ impl Uac2Session {
 
         Self {
             handle,
-            usb_fd,
+            usb_fd: AtomicI32::new(usb_fd),
             sample_rate_hz: clamped_sr,
             bit_depth: clamped_bits,
             channels: 2,
-            volume_db: startup_vol,
+            volume_db_bits: AtomicU32::new(startup_vol.to_bits()),
             control_interface: control_iface,
             streaming_interface: streaming_iface,
             active_alt_setting: active_alt_num,
@@ -172,7 +173,8 @@ impl Uac2Session {
             ring_buffer,
             telemetry,
             running,
-            worker,
+            closed: AtomicBool::new(false),
+            worker: Mutex::new(worker),
         }
     }
 
@@ -270,6 +272,10 @@ impl Uac2Session {
                                 let rc = unsafe { submit_urb(usb_fd, &mut **fb as *mut _) };
                                 if rc == 0 {
                                     fb_in_flight = true;
+                                } else if usbfs::is_hot_unplug_errno(rc) {
+                                    telemetry.usb_detached.store(true, Ordering::Release);
+                                    running.store(false, Ordering::Release);
+                                    break;
                                 }
                             }
                         }
@@ -306,7 +312,7 @@ impl Uac2Session {
                             if rc == 0 {
                                 in_flight[idx] = true;
                                 telemetry.urbs_submitted.fetch_add(1, Ordering::Relaxed);
-                            } else if rc == -19 || rc == -6 {
+                            } else if usbfs::is_hot_unplug_errno(rc) {
                                 // ENODEV (-19) / ENXIO (-6) indicates true hot-unplug
                                 telemetry.usb_detached.store(true, Ordering::Release);
                                 running.store(false, Ordering::Release);
@@ -325,6 +331,10 @@ impl Uac2Session {
                             let mut reaped_ptr: *mut UsbDevFsUrb = std::ptr::null_mut();
                             let rc = unsafe { reap_urb_ndelay(usb_fd, &mut reaped_ptr as *mut _) };
                             if rc != 0 || reaped_ptr.is_null() {
+                                if rc != 0 && usbfs::is_hot_unplug_errno(rc) {
+                                    telemetry.usb_detached.store(true, Ordering::Release);
+                                    running.store(false, Ordering::Release);
+                                }
                                 break;
                             }
                             reaped_any = true;
@@ -366,7 +376,8 @@ impl Uac2Session {
                         }
                     }
 
-                    // Clean URB teardown before closing FD
+                    // Clean URB teardown: discard every in-flight URB and drain reap queue
+                    // BEFORE worker exit so kernel pointers are released before close_fd().
                     for idx in 0..4 {
                         if in_flight[idx] {
                             unsafe {
@@ -379,6 +390,25 @@ impl Uac2Session {
                             unsafe {
                                 let _ = discard_urb(usb_fd, &mut **fb as *mut _);
                             }
+                        }
+                    }
+                    for _ in 0..16 {
+                        if !fb_in_flight && in_flight.iter().all(|&f| !f) {
+                            break;
+                        }
+                        let mut reaped_ptr: *mut UsbDevFsUrb = std::ptr::null_mut();
+                        let rc = unsafe { reap_urb_ndelay(usb_fd, &mut reaped_ptr as *mut _) };
+                        if rc == 0 && !reaped_ptr.is_null() {
+                            let tag = unsafe { (*reaped_ptr).usercontext as usize };
+                            if tag == 0xFF {
+                                fb_in_flight = false;
+                            } else if tag < 4 {
+                                in_flight[tag] = false;
+                            }
+                        } else if rc != 0 && usbfs::is_hot_unplug_errno(rc) {
+                            break;
+                        } else {
+                            thread::sleep(Duration::from_micros(500));
                         }
                     }
                 }
@@ -401,43 +431,69 @@ impl Uac2Session {
             .expect("spawn uac2 iso thread")
     }
 
+    pub fn volume_db(&self) -> f32 {
+        f32::from_bits(self.volume_db_bits.load(Ordering::Acquire))
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn write_pcm(&self, pcm_bytes: &[u8]) -> usize {
+        if self.closed.load(Ordering::Acquire)
+            || self.telemetry.usb_detached.load(Ordering::Acquire)
+        {
+            return 0;
+        }
         self.ring_buffer.write(pcm_bytes)
     }
 
-    pub fn set_volume_db(&mut self, requested_db: f32) -> f32 {
-        self.volume_db = requested_db.clamp(-96.0, 0.0);
+    pub fn set_volume_db(&self, requested_db: f32) -> f32 {
+        let clamped = requested_db.clamp(-96.0, 0.0);
+        self.volume_db_bits.store(clamped.to_bits(), Ordering::Release);
         #[cfg(target_os = "android")]
-        if self.usb_fd >= 0 {
-            if let (Some(ctrl_if), Some(fu_id)) = (self.control_interface, self.feature_unit_id) {
-                let _ = usbfs::linux_usbfs::set_uac2_feature_volume_db(
-                    self.usb_fd,
-                    ctrl_if,
-                    fu_id,
-                    self.volume_db,
-                );
+        if !self.closed.load(Ordering::Acquire) {
+            let fd = self.usb_fd.load(Ordering::Acquire);
+            if fd >= 0 {
+                if let (Some(ctrl_if), Some(fu_id)) = (self.control_interface, self.feature_unit_id) {
+                    let _ = usbfs::linux_usbfs::set_uac2_feature_volume_db(
+                        fd,
+                        ctrl_if,
+                        fu_id,
+                        clamped,
+                    );
+                }
             }
         }
-        self.volume_db
+        clamped
     }
 
-    pub fn teardown(&mut self) {
-        self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+    /// Idempotent, thread-safe teardown: marks session closed, joins the ISO worker (which discards
+    /// and drains all in-flight URBs), releases USB interfaces, and closes `usb_fd` at most once.
+    pub fn teardown(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
         }
+        self.running.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        let fd = self.usb_fd.swap(-1, Ordering::AcqRel);
         #[cfg(target_os = "android")]
-        if self.usb_fd >= 0 {
+        if fd >= 0 {
             if let Some(stream_if) = self.streaming_interface {
-                let _ = usbfs::linux_usbfs::set_interface_alt(self.usb_fd, stream_if, 0);
-                usbfs::linux_usbfs::release_interface(self.usb_fd, stream_if);
+                let _ = usbfs::linux_usbfs::set_interface_alt(fd, stream_if, 0);
+                usbfs::linux_usbfs::release_interface(fd, stream_if);
             }
             if let Some(ctrl_if) = self.control_interface {
-                usbfs::linux_usbfs::release_interface(self.usb_fd, ctrl_if);
+                usbfs::linux_usbfs::release_interface(fd, ctrl_if);
             }
-            usbfs::linux_usbfs::close_fd(self.usb_fd);
-            self.usb_fd = -1;
+            usbfs::linux_usbfs::close_fd(fd);
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = fd;
     }
 
     pub fn to_telemetry_json(&self) -> String {
@@ -446,7 +502,7 @@ impl Uac2Session {
             self.handle,
             self.sample_rate_hz,
             self.bit_depth,
-            self.volume_db,
+            self.volume_db(),
             self.active_alt_setting,
             self.telemetry.async_feedback_active.load(Ordering::Relaxed),
             self.telemetry.feedback_packets.load(Ordering::Relaxed),
@@ -466,10 +522,14 @@ impl Drop for Uac2Session {
 }
 
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
-static SESSIONS: OnceLock<Mutex<HashMap<i64, Uac2Session>>> = OnceLock::new();
+static SESSIONS: OnceLock<Mutex<HashMap<i64, Arc<Uac2Session>>>> = OnceLock::new();
 
-fn session_registry() -> &'static Mutex<HashMap<i64, Uac2Session>> {
+fn session_registry() -> &'static Mutex<HashMap<i64, Arc<Uac2Session>>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_session(handle: i64) -> Option<Arc<Uac2Session>> {
+    session_registry().lock().ok()?.get(&handle).cloned()
 }
 
 pub fn clamp_startup_volume_db(requested_db: f32) -> f32 {
@@ -497,11 +557,18 @@ pub extern "C" fn Java_com_vibeplay_core_audio_NativeUac2Bridge_nativeOpenSessio
         return -1;
     }
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    let session = Uac2Session::open(handle, usb_fd, sample_rate_hz as u32, bit_depth as u8, None);
+    let session = Arc::new(Uac2Session::open(
+        handle,
+        usb_fd,
+        sample_rate_hz as u32,
+        bit_depth as u8,
+        None,
+    ));
     if let Ok(mut guard) = session_registry().lock() {
         guard.insert(handle, session);
         handle
     } else {
+        session.teardown();
         -1
     }
 }
@@ -517,14 +584,13 @@ pub extern "C" fn Java_com_vibeplay_core_audio_NativeUac2Bridge_nativeWritePcm(
     if session_handle <= 0 || length <= 0 {
         return 0;
     }
+    // Clone Arc outside of JNI slice copy so registry lock is never held during writes or teardown.
+    let Some(session) = lookup_session(session_handle) else {
+        return 0;
+    };
     unsafe {
         jni_ffi::with_byte_array_slice(env, pcm_bytes, length, |slice| {
-            if let Ok(guard) = session_registry().lock() {
-                if let Some(session) = guard.get(&session_handle) {
-                    return session.write_pcm(slice) as JInt;
-                }
-            }
-            0
+            session.write_pcm(slice) as JInt
         })
     }
 }
@@ -536,11 +602,9 @@ pub extern "C" fn Java_com_vibeplay_core_audio_NativeUac2Bridge_nativeSetVolumeD
     session_handle: JLong,
     attenuation_db: JFloat,
 ) -> JBoolean {
-    if let Ok(mut guard) = session_registry().lock() {
-        if let Some(session) = guard.get_mut(&session_handle) {
-            session.set_volume_db(attenuation_db);
-            return JNI_TRUE;
-        }
+    if let Some(session) = lookup_session(session_handle) {
+        session.set_volume_db(attenuation_db);
+        return JNI_TRUE;
     }
     JNI_FALSE
 }
@@ -551,10 +615,8 @@ pub extern "C" fn Java_com_vibeplay_core_audio_NativeUac2Bridge_nativeGetTelemet
     _class: JClass,
     session_handle: JLong,
 ) -> JString {
-    let json = session_registry()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.get(&session_handle).map(Uac2Session::to_telemetry_json))
+    let json = lookup_session(session_handle)
+        .map(|s| s.to_telemetry_json())
         .unwrap_or_else(|| "{}".to_string());
     unsafe { jni_ffi::new_java_string(env, &json) }
 }
@@ -565,10 +627,13 @@ pub extern "C" fn Java_com_vibeplay_core_audio_NativeUac2Bridge_nativeCloseSessi
     _class: JClass,
     session_handle: JLong,
 ) {
-    if let Ok(mut guard) = session_registry().lock() {
-        if let Some(mut session) = guard.remove(&session_handle) {
-            session.teardown();
-        }
+    // Remove from registry first, release the global mutex, then run blocking worker.join() teardown.
+    let removed = session_registry()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.remove(&session_handle));
+    if let Some(session) = removed {
+        session.teardown();
     }
 }
 
@@ -585,6 +650,45 @@ mod tests {
         assert_eq!(clamp_startup_volume_db(-60.0), -60.0);
         assert_eq!(db_to_uac2_q8_8(-40.0), -10_240);
         assert_eq!(db_to_uac2_q8_8(-96.0), i16::MIN);
+        assert!(is_hot_unplug_errno(ERRNO_ENODEV));
+        assert!(is_hot_unplug_errno(-ERRNO_ENODEV));
+        assert!(is_hot_unplug_errno(ERRNO_ENXIO));
+        assert!(is_hot_unplug_errno(-ERRNO_ENXIO));
+        assert!(!is_hot_unplug_errno(-11)); // EAGAIN is not hot-unplug
+    }
+
+    #[test]
+    fn open_session_applies_safe_startup_volume_floor_before_streaming() {
+        let session = Uac2Session::open(7, -1, 96_000, 24, None);
+        assert_eq!(session.volume_db(), SAFE_STARTUP_VOLUME_FLOOR_DB);
+        assert_eq!(db_to_uac2_q8_8(session.volume_db()), -10_240);
+        session.teardown();
+        // Second teardown is idempotent
+        session.teardown();
+        assert!(session.is_closed());
+    }
+
+    #[test]
+    fn concurrent_write_pcm_and_teardown_never_race() {
+        let session = Arc::new(Uac2Session::open(42, -1, 48_000, 16, None));
+        let writer_session = Arc::clone(&session);
+        let closer_session = Arc::clone(&session);
+
+        let writer = thread::spawn(move || {
+            let chunk = [0x2Au8; 256];
+            for _ in 0..200 {
+                let _ = writer_session.write_pcm(&chunk);
+            }
+        });
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(1));
+            closer_session.teardown();
+        });
+
+        writer.join().expect("writer thread");
+        closer.join().expect("closer thread");
+        assert!(session.is_closed());
+        assert_eq!(session.write_pcm(&[1, 2, 3, 4]), 0);
     }
 
     #[test]

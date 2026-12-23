@@ -49,6 +49,8 @@ data class WearBrowseItem(
     val isPlayable: Boolean,
     val artUri: String? = null,
     val badgeText: String? = null,
+    /** Compact JPEG thumbnail (Base64, <= 2.5 KB) safe for Wear Data Layer payload limits. */
+    val thumbnailB64: String? = null,
 )
 
 @Serializable
@@ -66,6 +68,8 @@ data class WearPlaybackState(
     val formatBadge: String = "",
     val isBitPerfect: Boolean = false,
     val isConnected: Boolean = false,
+    /** Compact JPEG Now Playing artwork thumbnail (Base64, <= 8 KB). */
+    val thumbnailB64: String? = null,
 )
 
 interface WearSyncClient {

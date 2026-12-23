@@ -48,13 +48,15 @@ class QueueManager(
         val dao = queueDao ?: return _state.value
         val entries = dao.getQueueEntries().map { it.trackId }
         val snap = dao.getSnapshot()
+        val safeIndex = if (entries.isEmpty()) -1 else (snap?.currentIndex ?: -1).coerceIn(-1, entries.lastIndex)
+        val safePositionMs = if (entries.isEmpty()) 0L else (snap?.positionMs ?: 0L).coerceAtLeast(0L)
         val restored = QueueState(
             trackIds = entries,
-            currentIndex = (snap?.currentIndex ?: -1).coerceIn(-1, entries.lastIndex),
+            currentIndex = safeIndex,
             shuffleEnabled = snap?.shuffleEnabled ?: false,
             repeatMode = runCatching { RepeatMode.valueOf(snap?.repeatMode ?: "OFF") }
                 .getOrDefault(RepeatMode.OFF),
-            savedPositionMs = snap?.positionMs ?: 0L,
+            savedPositionMs = safePositionMs,
         )
         _state.value = restored
         return restored

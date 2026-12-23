@@ -50,6 +50,8 @@ updates:
         versions: [">= 1.10.0"]
       - dependency-name: "org.jetbrains.kotlinx:kotlinx-serialization*"
         versions: [">= 1.8.0"]
+      - dependency-name: "androidx.room:*"
+        versions: [">= 2.8.0"]
     groups:
       androidx-compose:
         patterns:

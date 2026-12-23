@@ -204,6 +204,40 @@ class QueueManagerTest {
     }
 
     @Test
+    fun restoreFromDatabase_handlesEmptyQueueSafely() = runTest {
+        // 1. Completely empty database (no entries, no snapshot)
+        val emptyDao = FakeQueueDao()
+        val manager1 = QueueManager(queueDao = emptyDao)
+        val restoredEmpty = manager1.restoreFromDatabase()
+        assertTrue(restoredEmpty.trackIds.isEmpty())
+        assertEquals(-1, restoredEmpty.currentIndex)
+        assertNull(restoredEmpty.currentTrackId)
+        assertNull(restoredEmpty.nextTrackId)
+        assertEquals(0L, restoredEmpty.savedPositionMs)
+        assertEquals(RepeatMode.OFF, restoredEmpty.repeatMode)
+
+        // 2. Empty queue entries with a stale non-zero snapshot
+        val staleDao = FakeQueueDao()
+        staleDao.saveSnapshot(
+            PlaybackSnapshotEntity(
+                id = 0,
+                currentIndex = 5,
+                positionMs = 12_000L,
+                shuffleEnabled = true,
+                repeatMode = RepeatMode.ALL.name,
+                updatedAtMs = 500L,
+            ),
+        )
+        val manager2 = QueueManager(queueDao = staleDao)
+        val restoredStale = manager2.restoreFromDatabase()
+        assertTrue(restoredStale.trackIds.isEmpty())
+        assertEquals(-1, restoredStale.currentIndex)
+        assertEquals(0L, restoredStale.savedPositionMs)
+        assertEquals(RepeatMode.ALL, restoredStale.repeatMode)
+        assertTrue(restoredStale.shuffleEnabled)
+    }
+
+    @Test
     fun saveQueueAsPlaylist_persistsEntriesAndRejectsBlankOrEmpty() = runTest {
         val queueDao = FakeQueueDao()
         val playlistDao = FakePlaylistDao()

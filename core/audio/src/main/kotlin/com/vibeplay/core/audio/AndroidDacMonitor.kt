@@ -22,17 +22,29 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
+ * Read-only view of an active direct USB UAC2 session, decoupled from Android's [UsbDeviceConnection]
+ * so PCM bridge routing can be unit-tested on the JVM.
+ */
+interface DirectUsbSession {
+    val deviceId: String
+    val deviceName: String
+    val nativeSessionHandle: Long
+    val sampleRateHz: Int
+    val bitDepth: Int
+}
+
+/**
  * Holds a live [UsbDeviceConnection] alongside its native `:native:uac2-transport` session handle.
  * The Kotlin [UsbDeviceConnection] MUST remain open until native URB teardown finishes.
  */
 data class ActiveUsbDirectSession(
-    val deviceId: String,
-    val deviceName: String,
+    override val deviceId: String,
+    override val deviceName: String,
     val connection: UsbDeviceConnection,
-    val nativeSessionHandle: Long,
-    val sampleRateHz: Int,
-    val bitDepth: Int,
-)
+    override val nativeSessionHandle: Long,
+    override val sampleRateHz: Int,
+    override val bitDepth: Int,
+) : DirectUsbSession
 
 /**
  * Production Android implementation of [DacMonitor] bridging `AudioManager` + `UsbManager`.

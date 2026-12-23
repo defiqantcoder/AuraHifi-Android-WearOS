@@ -30,6 +30,10 @@
     <string name="wear_outputs_empty">Connect phone for outputs</string>
     <string name="wear_device_active">ACTIVE</string>
     <string name="wear_tile_label">AuraHiFi Quick Control</string>
+    <string name="wear_tile_description">Quick playback control and library shortcut for AuraHiFi</string>
+    <string name="wear_tile_play">PLAY</string>
+    <string name="wear_tile_pause">PAUSE</string>
+    <string name="wear_tile_browse">BROWSE</string>
     <string name="wear_auto_launch_notif_text">Tap to open AuraHiFi watch controls</string>
 
     <string name="wear_cd_prev">Previous track</string>

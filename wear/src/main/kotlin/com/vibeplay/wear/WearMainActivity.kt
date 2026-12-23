@@ -1,10 +1,14 @@
 package com.vibeplay.wear
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
+import android.util.LruCache
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -51,9 +55,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.rotary.onRotaryScrollEvent
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,7 +97,36 @@ import com.vibeplay.core.sync.WearPlaybackState
 import com.vibeplay.wear.ui.theme.WearAuraColors
 import com.vibeplay.wear.ui.theme.WearAuraTheme
 import com.vibeplay.wear.ui.theme.WearMonoSmall
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+private object WearThumbCache {
+    private val cache = object : LruCache<String, ImageBitmap>(32) {}
+    fun get(key: String): ImageBitmap? = cache.get(key)
+    fun put(key: String, bmp: ImageBitmap) {
+        cache.put(key, bmp)
+    }
+}
+
+@Composable
+private fun rememberDecodedWearThumb(b64: String?): ImageBitmap? {
+    var bmp by remember(b64) { mutableStateOf(b64?.let { WearThumbCache.get(it) }) }
+    LaunchedEffect(b64) {
+        if (b64.isNullOrBlank() || bmp != null) return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
+            runCatching {
+                val bytes = Base64.decode(b64, Base64.DEFAULT)
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (decoded != null) {
+            WearThumbCache.put(b64, decoded)
+            bmp = decoded
+        }
+    }
+    return bmp
+}
 
 private const val ROUTE_HOME = "home"
 private const val ROUTE_LIST = "list/{title}/{browseType}?parentId={parentId}&contextType={contextType}&contextId={contextId}"
@@ -112,17 +148,28 @@ private fun listRoute(
 class WearMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val startTab = intent?.getStringExtra(EXTRA_START_TAB)
+            ?: intent?.data?.getQueryParameter("tab")
+        val initialPage = if (startTab == TAB_BROWSE) 0 else 1
         val syncClient = DataLayerWearSyncClient(applicationContext)
         setContent {
             WearAuraTheme {
-                WearAppShell(syncClient = syncClient)
+                WearAppShell(syncClient = syncClient, initialPage = initialPage)
             }
         }
+    }
+
+    companion object {
+        const val EXTRA_START_TAB = "start_tab"
+        const val TAB_BROWSE = "browse"
     }
 }
 
 @Composable
-private fun WearAppShell(syncClient: DataLayerWearSyncClient) {
+private fun WearAppShell(
+    syncClient: DataLayerWearSyncClient,
+    initialPage: Int = 1,
+) {
     val navController = rememberSwipeDismissableNavController()
     val scope = rememberCoroutineScope()
     val playbackState by syncClient.playbackState.collectAsStateWithLifecycle(
@@ -130,7 +177,7 @@ private fun WearAppShell(syncClient: DataLayerWearSyncClient) {
     )
 
     // Root horizontal pager: 0 = Browse Hub, 1 = Now Playing (default), 2 = Volume & DAC
-    val pagerState = rememberPagerState(initialPage = 1, pageCount = { 3 })
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { 3 })
 
     SwipeDismissableNavHost(
         navController = navController,
@@ -319,27 +366,45 @@ private fun WearNowPlayingPage(
                     )
                 }
 
-                // Track Title & Artist
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                // Track Title & Artist (with compact album art thumbnail when available)
+                val nowThumb = rememberDecodedWearThumb(state.thumbnailB64)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = state.title.ifBlank { stringResource(R.string.wear_now_playing_idle_title) },
-                        style = MaterialTheme.typography.title3,
-                        color = WearAuraColors.OnSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
-                    Text(
-                        text = state.artist.ifBlank { stringResource(R.string.wear_now_playing_idle_subtitle) },
-                        style = MaterialTheme.typography.body2,
-                        color = WearAuraColors.OnSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                    )
+                    if (nowThumb != null) {
+                        Image(
+                            bitmap = nowThumb,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(4.dp))
+                                .border(1.dp, WearAuraColors.Divider, RoundedCornerShape(4.dp)),
+                        )
+                    }
+                    Column(
+                        horizontalAlignment = if (nowThumb != null) Alignment.Start else Alignment.CenterHorizontally,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = state.title.ifBlank { stringResource(R.string.wear_now_playing_idle_title) },
+                            style = MaterialTheme.typography.title3,
+                            color = WearAuraColors.OnSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = if (nowThumb != null) TextAlign.Start else TextAlign.Center,
+                        )
+                        Text(
+                            text = state.artist.ifBlank { stringResource(R.string.wear_now_playing_idle_subtitle) },
+                            style = MaterialTheme.typography.body2,
+                            color = WearAuraColors.OnSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = if (nowThumb != null) TextAlign.Start else TextAlign.Center,
+                        )
+                    }
                 }
 
                 // Transport Controls (larger hit targets for watch use)
@@ -619,6 +684,7 @@ private fun WearListPickerScreen(
                 }
             } else {
                 items(items, key = { it.id }) { item ->
+                    val itemThumb = rememberDecodedWearThumb(item.thumbnailB64)
                     Chip(
                         onClick = {
                             when {
@@ -654,6 +720,18 @@ private fun WearListPickerScreen(
                                 )
                             }
                         },
+                        icon = if (itemThumb != null) {
+                            {
+                                Image(
+                                    bitmap = itemThumb,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                )
+                            }
+                        } else null,
                         label = { Text(item.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         secondaryLabel = if (item.subtitle.isNotBlank()) {
                             { Text(item.subtitle, maxLines = 1, overflow = TextOverflow.Ellipsis) }

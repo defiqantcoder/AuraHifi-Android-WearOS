@@ -80,6 +80,27 @@ internal class FakePlaylistDao(
     override suspend fun getAllPlaylistsOnce(): List<PlaylistEntity> =
         playlists.values.sortedByDescending { it.updatedAtMs }
 
+    override suspend fun getPlaylistsPage(
+        isSmart: Boolean,
+        queryPattern: String?,
+        limit: Int,
+        offset: Int,
+    ): List<PlaylistEntity> {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return playlists.values
+            .filter { it.isSmart == isSmart && (needle.isNullOrEmpty() || it.name.lowercase().contains(needle)) }
+            .sortedByDescending { it.updatedAtMs }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override suspend fun countPlaylists(isSmart: Boolean, queryPattern: String?): Int {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return playlists.values.count {
+            it.isSmart == isSmart && (needle.isNullOrEmpty() || it.name.lowercase().contains(needle))
+        }
+    }
+
     override suspend fun getPlaylistById(playlistId: String): PlaylistEntity? =
         playlists[playlistId]
 
@@ -152,6 +173,78 @@ internal class FakeLibraryDao : LibraryDao {
     override suspend fun getTracksByIds(trackIds: List<String>): List<TrackEntity> =
         trackIds.mapNotNull { tracks[it] }
 
+    override suspend fun getArtistsByIds(artistIds: List<String>): List<ArtistEntity> =
+        artistIds.mapNotNull { artists[it] }
+
+    override suspend fun getTracksPage(queryPattern: String?, limit: Int, offset: Int): List<TrackEntity> {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return tracks.values
+            .filter { t ->
+                needle.isNullOrEmpty() ||
+                    t.title.lowercase().contains(needle) ||
+                    artists[t.artistId]?.name.orEmpty().lowercase().contains(needle)
+            }
+            .sortedBy { it.title.lowercase() }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override suspend fun countTracks(queryPattern: String?): Int =
+        getTracksPage(queryPattern, Int.MAX_VALUE, 0).size
+
+    override suspend fun getFavoriteTracksPage(queryPattern: String?, limit: Int, offset: Int): List<TrackEntity> {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return tracks.values
+            .filter { t ->
+                t.isFavorite && (
+                    needle.isNullOrEmpty() ||
+                        t.title.lowercase().contains(needle) ||
+                        artists[t.artistId]?.name.orEmpty().lowercase().contains(needle)
+                    )
+            }
+            .sortedBy { it.title.lowercase() }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override suspend fun countFavoriteTracks(queryPattern: String?): Int =
+        getFavoriteTracksPage(queryPattern, Int.MAX_VALUE, 0).size
+
+    override suspend fun getArtistsPage(queryPattern: String?, limit: Int, offset: Int): List<ArtistEntity> {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return artists.values
+            .filter { needle.isNullOrEmpty() || it.name.lowercase().contains(needle) }
+            .sortedBy { (it.sortName ?: it.name).lowercase() }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override suspend fun countArtists(queryPattern: String?): Int =
+        getArtistsPage(queryPattern, Int.MAX_VALUE, 0).size
+
+    override suspend fun getAlbumsPage(
+        artistId: String?,
+        queryPattern: String?,
+        limit: Int,
+        offset: Int,
+    ): List<AlbumEntity> {
+        val needle = queryPattern?.trim('%')?.lowercase()
+        return albums.values
+            .filter { al ->
+                (artistId == null || al.artistId == artistId) && (
+                    needle.isNullOrEmpty() ||
+                        al.title.lowercase().contains(needle) ||
+                        artists[al.artistId]?.name.orEmpty().lowercase().contains(needle)
+                    )
+            }
+            .sortedBy { it.title.lowercase() }
+            .drop(offset.coerceAtLeast(0))
+            .take(limit.coerceAtLeast(0))
+    }
+
+    override suspend fun countAlbums(artistId: String?, queryPattern: String?): Int =
+        getAlbumsPage(artistId, queryPattern, Int.MAX_VALUE, 0).size
+
     override suspend fun getTrackByUri(uri: String): TrackEntity? =
         tracks.values.firstOrNull { it.uri == uri }
 
@@ -193,6 +286,9 @@ internal class FakeLibraryDao : LibraryDao {
     override fun observeFolders(): Flow<List<LibraryFolderEntity>> =
         MutableStateFlow(folders.values.toList())
 
+    override suspend fun getAllFoldersOnce(): List<LibraryFolderEntity> =
+        folders.values.toList()
+
     override fun observeTrackCount(): Flow<Int> =
         observeAllTracks().map { it.size }
 
@@ -212,8 +308,32 @@ internal class FakeLibraryDao : LibraryDao {
         folders[folder.id] = folder
     }
 
+    override suspend fun updateTrackMetadata(trackId: String, year: Int?, genre: String, artUri: String?) {
+        val existing = tracks[trackId] ?: return
+        tracks[trackId] = existing.copy(year = year, genre = genre, artUri = artUri)
+    }
+
+    override suspend fun updateAlbumMetadata(albumId: String, year: Int?, artUri: String?) {
+        val existing = albums[albumId] ?: return
+        albums[albumId] = existing.copy(year = year, artUri = artUri)
+    }
+
     override suspend fun deleteFolder(folderId: String) {
         folders.remove(folderId)
+    }
+
+    override suspend fun deleteTracksByIds(trackIds: List<String>) {
+        trackIds.forEach { tracks.remove(it) }
+    }
+
+    override suspend fun deleteOrphanAlbums() {
+        val activeAlbumIds = tracks.values.map { it.albumId }.toSet()
+        albums.keys.retainAll(activeAlbumIds)
+    }
+
+    override suspend fun deleteOrphanArtists() {
+        val activeArtistIds = tracks.values.map { it.artistId }.toSet() + albums.values.map { it.artistId }.toSet()
+        artists.keys.retainAll(activeArtistIds)
     }
 
     override suspend fun setFavorite(trackId: String, isFavorite: Boolean) {

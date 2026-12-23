@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RawQuery
+import androidx.room.Upsert
 import androidx.sqlite.db.SupportSQLiteQuery
 import com.vibeplay.core.database.entity.AlbumEntity
 import com.vibeplay.core.database.entity.ArtistEntity
@@ -28,6 +29,91 @@ interface LibraryDao {
 
     @Query("SELECT * FROM tracks WHERE id IN (:trackIds)")
     suspend fun getTracksByIds(trackIds: List<String>): List<TrackEntity>
+
+    @Query("SELECT * FROM artists WHERE id IN (:artistIds)")
+    suspend fun getArtistsByIds(artistIds: List<String>): List<ArtistEntity>
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        LEFT JOIN artists ar ON ar.id = t.artist_id
+        WHERE (:queryPattern IS NULL OR LOWER(t.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        ORDER BY t.title COLLATE NOCASE ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getTracksPage(queryPattern: String?, limit: Int, offset: Int): List<TrackEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM tracks t
+        LEFT JOIN artists ar ON ar.id = t.artist_id
+        WHERE (:queryPattern IS NULL OR LOWER(t.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        """,
+    )
+    suspend fun countTracks(queryPattern: String?): Int
+
+    @Query(
+        """
+        SELECT t.* FROM tracks t
+        LEFT JOIN artists ar ON ar.id = t.artist_id
+        WHERE t.is_favorite = 1
+          AND (:queryPattern IS NULL OR LOWER(t.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        ORDER BY t.title COLLATE NOCASE ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getFavoriteTracksPage(queryPattern: String?, limit: Int, offset: Int): List<TrackEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM tracks t
+        LEFT JOIN artists ar ON ar.id = t.artist_id
+        WHERE t.is_favorite = 1
+          AND (:queryPattern IS NULL OR LOWER(t.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        """,
+    )
+    suspend fun countFavoriteTracks(queryPattern: String?): Int
+
+    @Query(
+        """
+        SELECT * FROM artists
+        WHERE (:queryPattern IS NULL OR LOWER(name) LIKE LOWER(:queryPattern))
+        ORDER BY COALESCE(sort_name, name) COLLATE NOCASE ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getArtistsPage(queryPattern: String?, limit: Int, offset: Int): List<ArtistEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM artists
+        WHERE (:queryPattern IS NULL OR LOWER(name) LIKE LOWER(:queryPattern))
+        """,
+    )
+    suspend fun countArtists(queryPattern: String?): Int
+
+    @Query(
+        """
+        SELECT al.* FROM albums al
+        LEFT JOIN artists ar ON ar.id = al.artist_id
+        WHERE (:artistId IS NULL OR al.artist_id = :artistId)
+          AND (:queryPattern IS NULL OR LOWER(al.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        ORDER BY al.title COLLATE NOCASE ASC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getAlbumsPage(artistId: String?, queryPattern: String?, limit: Int, offset: Int): List<AlbumEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM albums al
+        LEFT JOIN artists ar ON ar.id = al.artist_id
+        WHERE (:artistId IS NULL OR al.artist_id = :artistId)
+          AND (:queryPattern IS NULL OR LOWER(al.title) LIKE LOWER(:queryPattern) OR LOWER(COALESCE(ar.name, '')) LIKE LOWER(:queryPattern))
+        """,
+    )
+    suspend fun countAlbums(artistId: String?, queryPattern: String?): Int
 
     @Query("SELECT * FROM tracks WHERE uri = :uri LIMIT 1")
     suspend fun getTrackByUri(uri: String): TrackEntity?
@@ -71,23 +157,41 @@ interface LibraryDao {
     @Query("SELECT * FROM library_folders ORDER BY display_name COLLATE NOCASE ASC")
     fun observeFolders(): Flow<List<LibraryFolderEntity>>
 
+    @Query("SELECT * FROM library_folders ORDER BY display_name COLLATE NOCASE ASC")
+    suspend fun getAllFoldersOnce(): List<LibraryFolderEntity>
+
     @Query("SELECT COUNT(*) FROM tracks")
     fun observeTrackCount(): Flow<Int>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertArtists(artists: List<ArtistEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAlbums(albums: List<AlbumEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTracks(tracks: List<TrackEntity>)
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertFolder(folder: LibraryFolderEntity)
+
+    @Query("UPDATE tracks SET year = :year, genre = :genre, art_uri = :artUri WHERE id = :trackId")
+    suspend fun updateTrackMetadata(trackId: String, year: Int?, genre: String, artUri: String?)
+
+    @Query("UPDATE albums SET year = :year, art_uri = :artUri WHERE id = :albumId")
+    suspend fun updateAlbumMetadata(albumId: String, year: Int?, artUri: String?)
 
     @Query("DELETE FROM library_folders WHERE id = :folderId")
     suspend fun deleteFolder(folderId: String)
+
+    @Query("DELETE FROM tracks WHERE id IN (:trackIds)")
+    suspend fun deleteTracksByIds(trackIds: List<String>)
+
+    @Query("DELETE FROM albums WHERE id NOT IN (SELECT DISTINCT album_id FROM tracks)")
+    suspend fun deleteOrphanAlbums()
+
+    @Query("DELETE FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks) AND id NOT IN (SELECT DISTINCT artist_id FROM albums)")
+    suspend fun deleteOrphanArtists()
 
     @Query("UPDATE tracks SET is_favorite = :isFavorite WHERE id = :trackId")
     suspend fun setFavorite(trackId: String, isFavorite: Boolean)
@@ -123,7 +227,7 @@ interface PlaylistDao {
     )
     fun observePlaylistTracks(playlistId: String): Flow<List<TrackEntity>>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertPlaylist(playlist: PlaylistEntity)
 
     @Query("DELETE FROM playlists WHERE id = :playlistId")
@@ -134,6 +238,26 @@ interface PlaylistDao {
 
     @Query("SELECT * FROM playlists ORDER BY updated_at DESC")
     suspend fun getAllPlaylistsOnce(): List<PlaylistEntity>
+
+    @Query(
+        """
+        SELECT * FROM playlists
+        WHERE is_smart = :isSmart
+          AND (:queryPattern IS NULL OR LOWER(name) LIKE LOWER(:queryPattern))
+        ORDER BY updated_at DESC
+        LIMIT :limit OFFSET :offset
+        """,
+    )
+    suspend fun getPlaylistsPage(isSmart: Boolean, queryPattern: String?, limit: Int, offset: Int): List<PlaylistEntity>
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM playlists
+        WHERE is_smart = :isSmart
+          AND (:queryPattern IS NULL OR LOWER(name) LIKE LOWER(:queryPattern))
+        """,
+    )
+    suspend fun countPlaylists(isSmart: Boolean, queryPattern: String?): Int
 
     @Query("SELECT * FROM playlists WHERE id = :playlistId LIMIT 1")
     suspend fun getPlaylistById(playlistId: String): PlaylistEntity?

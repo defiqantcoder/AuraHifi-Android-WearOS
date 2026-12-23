@@ -30,8 +30,45 @@ data class LibraryScanProgress(
 )
 
 /**
+ * Deterministic LRU/size cache eviction helper for `cacheDir/artwork`.
+ * Sorts files by `(lastModified ASC, name ASC)` and removes oldest entries until
+ * total size <= [maxBytes] and file count <= [maxFiles].
+ */
+object ArtworkCacheEvictor {
+    const val DEFAULT_MAX_BYTES: Long = 32L * 1024L * 1024L
+    const val DEFAULT_MAX_FILES: Int = 500
+
+    fun evictToLimit(
+        cacheDir: File,
+        maxBytes: Long = DEFAULT_MAX_BYTES,
+        maxFiles: Int = DEFAULT_MAX_FILES,
+    ): Int {
+        val files = cacheDir.listFiles()?.filter { it.isFile } ?: return 0
+        var totalBytes = files.sumOf { it.length().coerceAtLeast(0L) }
+        var remainingCount = files.size
+        if (totalBytes <= maxBytes && remainingCount <= maxFiles) return 0
+
+        val sortedOldestFirst = files.sortedWith(
+            compareBy<File> { it.lastModified() }.thenBy { it.name },
+        )
+        var evicted = 0
+        for (file in sortedOldestFirst) {
+            if (totalBytes <= maxBytes && remainingCount <= maxFiles) break
+            val len = file.length().coerceAtLeast(0L)
+            if (file.delete()) {
+                totalBytes = (totalBytes - len).coerceAtLeast(0L)
+                remainingCount--
+                evicted++
+            }
+        }
+        return evicted
+    }
+}
+
+/**
  * Storage Access Framework (SAF) recursive folder scanner supporting:
  * FLAC, ALAC/M4A, WAV, MP3, OGG, and Opus, plus embedded & folder cover art caching.
+ * Properly distinguishes `ALBUMARTIST` (on [AlbumEntity]) from track `ARTIST` (on [TrackEntity]).
  * Zero hardcoded demo tracks.
  */
 class SafLibraryScanner(
@@ -53,6 +90,30 @@ class SafLibraryScanner(
 
     private val _progress = MutableStateFlow(LibraryScanProgress())
     val progress: StateFlow<LibraryScanProgress> = _progress.asStateFlow()
+
+    /**
+     * Re-scans all previously persisted SAF library folders to refresh tags such as
+     * `ALBUMARTIST`, cover art, and aggregate counts without losing favorites, play counts,
+     * playlists, or previously enriched metadata.
+     */
+    suspend fun rescanAllFolders(): Int = withContext(Dispatchers.IO) {
+        val folders = libraryDao.getAllFoldersOnce()
+        var total = 0
+        for (folder in folders) {
+            val treeUri = Uri.parse(folder.treeUri)
+            val rootDoc = runCatching { DocumentFile.fromTreeUri(appContext, treeUri) }.getOrNull()
+            if (rootDoc == null || !rootDoc.exists()) {
+                libraryDao.deleteFolder(folder.id)
+                continue
+            }
+            runCatching {
+                total += scanTreeUri(treeUri)
+            }
+        }
+        pruneDeletedTracks(seenUris = emptySet())
+        ArtworkCacheEvictor.evictToLimit(artCacheDir)
+        total
+    }
 
     suspend fun scanTreeUri(treeUri: Uri): Int = withContext(Dispatchers.IO) {
         val rootDoc = DocumentFile.fromTreeUri(appContext, treeUri)
@@ -80,9 +141,14 @@ class SafLibraryScanner(
             tracksIndexed = 0,
         )
 
+        // Preload existing rows so re-scans preserve user data & enriched artwork/tags
+        val existingTracksByUri = libraryDao.getAllTracksOnce().associateBy { it.uri }
+        val existingAlbumsById = libraryDao.getAllAlbumsOnce().associateBy { it.id }
+
         val artists = LinkedHashMap<String, ArtistEntity>()
         val albums = LinkedHashMap<String, AlbumEntity>()
         val tracks = mutableListOf<TrackEntity>()
+        val seenUris = HashSet<String>()
         var filesVisited = 0
 
         fun walk(dir: DocumentFile, dirName: String) {
@@ -102,10 +168,26 @@ class SafLibraryScanner(
                     if (ext !in SUPPORTED_EXTENSIONS) continue
 
                     filesVisited++
-                    val extracted = extractTrackMetadata(child.uri, fileName, ext, folderArtUri, now)
+                    val extracted = extractTrackMetadata(
+                        uri = child.uri,
+                        fileName = fileName,
+                        ext = ext,
+                        folderArtUri = folderArtUri,
+                        addedAtMs = now,
+                        existingTrack = existingTracksByUri[child.uri.toString()],
+                        existingAlbums = existingAlbumsById,
+                    )
                     if (extracted != null) {
-                        artists[extracted.artist.id] = extracted.artist
-                        albums[extracted.album.id] = extracted.album
+                        seenUris += child.uri.toString()
+                        artists[extracted.trackArtist.id] = extracted.trackArtist
+                        artists[extracted.albumArtist.id] = extracted.albumArtist
+
+                        val prevAlbum = albums[extracted.album.id] ?: existingAlbumsById[extracted.album.id]
+                        albums[extracted.album.id] = extracted.album.copy(
+                            year = extracted.album.year ?: prevAlbum?.year,
+                            artUri = extracted.album.artUri?.takeIf { it.isNotBlank() }
+                                ?: prevAlbum?.artUri?.takeIf { it.isNotBlank() },
+                        )
                         tracks += extracted.track
                     }
                     _progress.value = LibraryScanProgress(
@@ -121,8 +203,9 @@ class SafLibraryScanner(
         try {
             walk(rootDoc, folderDisplayName)
 
-            // Recompute artist & album aggregate counts
-            val albumCountsByArtist = albums.values.groupingBy { it.artistId }.eachCount()
+            // Persist safely via @Upsert (ON CONFLICT DO UPDATE — zero CASCADE deletes)
+            val allAlbumsMerged = LinkedHashMap(existingAlbumsById).apply { putAll(albums) }
+            val albumCountsByArtist = allAlbumsMerged.values.groupingBy { it.artistId }.eachCount()
             val trackCountsByArtist = tracks.groupingBy { it.artistId }.eachCount()
             val trackCountsByAlbum = tracks.groupingBy { it.albumId }.eachCount()
 
@@ -133,12 +216,16 @@ class SafLibraryScanner(
                 )
             }
             val finalAlbums = albums.values.map { al ->
-                al.copy(trackCount = trackCountsByAlbum[al.id] ?: 0)
+                al.copy(trackCount = trackCountsByAlbum[al.id] ?: al.trackCount)
             }
 
             if (finalArtists.isNotEmpty()) libraryDao.upsertArtists(finalArtists)
             if (finalAlbums.isNotEmpty()) libraryDao.upsertAlbums(finalAlbums)
             if (tracks.isNotEmpty()) libraryDao.upsertTracks(tracks)
+
+            // Prune deleted/orphaned SAF tracks while preserving intact tracks' favorites & history
+            pruneDeletedTracks(seenUris)
+            ArtworkCacheEvictor.evictToLimit(artCacheDir)
 
             libraryDao.upsertFolder(
                 LibraryFolderEntity(
@@ -168,7 +255,8 @@ class SafLibraryScanner(
     }
 
     private data class ExtractedRecord(
-        val artist: ArtistEntity,
+        val trackArtist: ArtistEntity,
+        val albumArtist: ArtistEntity,
         val album: AlbumEntity,
         val track: TrackEntity,
     )
@@ -179,6 +267,8 @@ class SafLibraryScanner(
         ext: String,
         folderArtUri: String?,
         addedAtMs: Long,
+        existingTrack: TrackEntity?,
+        existingAlbums: Map<String, AlbumEntity>,
     ): ExtractedRecord? {
         val retriever = MediaMetadataRetriever()
         val extractor = MediaExtractor()
@@ -187,18 +277,23 @@ class SafLibraryScanner(
             val fallbackTitle = fileName.substringBeforeLast('.')
             val title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
                 ?.takeIf { it.isNotBlank() } ?: fallbackTitle
-            val artistName = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
-                ?.takeIf { it.isNotBlank() }
-                ?: retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
-                    ?.takeIf { it.isNotBlank() }
-                ?: "Unknown Artist"
+            val rawTrackArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?.trim()?.takeIf { it.isNotBlank() }
+            val rawAlbumArtist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                ?.trim()?.takeIf { it.isNotBlank() }
+
+            val artistName = rawTrackArtist ?: rawAlbumArtist ?: "Unknown Artist"
+            val albumArtistName = rawAlbumArtist ?: artistName
             val albumTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
-                ?.takeIf { it.isNotBlank() } ?: "Unknown Album"
-            val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE).orEmpty()
+                ?.trim()?.takeIf { it.isNotBlank() } ?: "Unknown Album"
+            val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
+                ?.takeIf { it.isNotBlank() }
+                ?: existingTrack?.genre.orEmpty()
             val year = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR)
                 ?.take(4)?.toIntOrNull()
+                ?: existingTrack?.year
             val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
+                ?.toLongOrNull() ?: existingTrack?.durationMs ?: 0L
             val trackNumber = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)
                 ?.substringBefore('/')?.toIntOrNull()
             val discNumber = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)
@@ -219,7 +314,6 @@ class SafLibraryScanner(
             var channels: Int? = 2
             var codec = normalizeCodec(ext, null)
 
-            // Inspect MediaExtractor track format for accurate sample rate / bit depth / codec
             runCatching {
                 extractor.setDataSource(appContext, uri, null)
                 for (i in 0 until extractor.trackCount) {
@@ -241,23 +335,33 @@ class SafLibraryScanner(
                 }
             }
 
-            val artistId = stableId("artist:${artistName.lowercase()}")
-            val albumId = stableId("album:${artistId}:${albumTitle.lowercase()}")
-            val trackId = stableId("track:$uri")
+            val trackArtistId = stableId("artist:${artistName.lowercase()}")
+            val albumArtistId = stableId("artist:${albumArtistName.lowercase()}")
+            // Key albums by albumArtistId so compilation / soundtrack tracks group into ONE album!
+            val albumId = stableId("album:${albumArtistId}:${albumTitle.lowercase()}")
+            val trackId = existingTrack?.id ?: stableId("track:$uri")
 
-            // Cache embedded cover art or fall back to folder cover art
-            val artUri = cacheEmbeddedArtwork(albumId, retriever.embeddedPicture) ?: folderArtUri
+            // Cache embedded cover art or fall back to folder art, then any previously cached/enriched art
+            val freshArt = cacheEmbeddedArtwork(albumId, retriever.embeddedPicture) ?: folderArtUri
+            val preservedArt = existingTrack?.artUri?.takeIf { it.isNotBlank() }
+                ?: existingAlbums[albumId]?.artUri?.takeIf { it.isNotBlank() }
+            val artUri = freshArt ?: preservedArt
 
             ExtractedRecord(
-                artist = ArtistEntity(
-                    id = artistId,
+                trackArtist = ArtistEntity(
+                    id = trackArtistId,
                     name = artistName,
                     sortName = artistName.removePrefix("The ").removePrefix("the "),
+                ),
+                albumArtist = ArtistEntity(
+                    id = albumArtistId,
+                    name = albumArtistName,
+                    sortName = albumArtistName.removePrefix("The ").removePrefix("the "),
                 ),
                 album = AlbumEntity(
                     id = albumId,
                     title = albumTitle,
-                    artistId = artistId,
+                    artistId = albumArtistId,
                     year = year,
                     artUri = artUri,
                 ),
@@ -265,20 +369,31 @@ class SafLibraryScanner(
                     id = trackId,
                     uri = uri.toString(),
                     title = title,
-                    artistId = artistId,
+                    artistId = trackArtistId,
                     albumId = albumId,
                     genre = genre,
                     year = year,
                     trackNumber = trackNumber,
                     discNumber = discNumber,
                     durationMs = durationMs,
-                    sampleRateHz = sampleRateHz ?: 44_100,
-                    bitDepth = bitDepth ?: if (codec in setOf("FLAC", "ALAC", "WAV")) 16 else null,
+                    sampleRateHz = sampleRateHz ?: existingTrack?.sampleRateHz ?: 44_100,
+                    bitDepth = bitDepth ?: existingTrack?.bitDepth
+                        ?: if (codec in setOf("FLAC", "ALAC", "WAV")) 16 else null,
                     codec = codec,
-                    bitrateKbps = bitrateKbps,
-                    channels = channels,
+                    bitrateKbps = bitrateKbps ?: existingTrack?.bitrateKbps,
+                    channels = channels ?: existingTrack?.channels ?: 2,
                     artUri = artUri,
-                    addedAtMs = addedAtMs,
+                    bpm = existingTrack?.bpm,
+                    danceability = existingTrack?.danceability,
+                    energy = existingTrack?.energy,
+                    musicalKey = existingTrack?.musicalKey,
+                    musicalScale = existingTrack?.musicalScale,
+                    camelotKey = existingTrack?.camelotKey,
+                    replayGainTrackDb = existingTrack?.replayGainTrackDb,
+                    isFavorite = existingTrack?.isFavorite ?: false,
+                    playCount = existingTrack?.playCount ?: 0,
+                    lastPlayedAtMs = existingTrack?.lastPlayedAtMs,
+                    addedAtMs = existingTrack?.addedAtMs ?: addedAtMs,
                 ),
             )
         } catch (_: Throwable) {
@@ -289,13 +404,40 @@ class SafLibraryScanner(
         }
     }
 
+    private suspend fun pruneDeletedTracks(seenUris: Set<String>) {
+        val existingTracks = libraryDao.getAllTracksOnce()
+        val orphanIds = existingTracks
+            .filter { track ->
+                track.uri !in seenUris && !safUriExists(track.uri)
+            }
+            .map { it.id }
+        if (orphanIds.isNotEmpty()) {
+            orphanIds.chunked(250).forEach { batch ->
+                libraryDao.deleteTracksByIds(batch)
+            }
+            libraryDao.deleteOrphanAlbums()
+            libraryDao.deleteOrphanArtists()
+        }
+    }
+
+    private fun safUriExists(uriString: String): Boolean = runCatching {
+        val uri = Uri.parse(uriString)
+        if (uri.scheme == "file") {
+            uri.path?.let { File(it).exists() } ?: false
+        } else {
+            DocumentFile.fromSingleUri(appContext, uri)?.exists() == true
+        }
+    }.getOrDefault(false)
+
     private fun cacheEmbeddedArtwork(albumId: String, pictureBytes: ByteArray?): String? {
         if (pictureBytes == null || pictureBytes.isEmpty()) return null
         val target = File(artCacheDir, "$albumId.jpg")
         if (!target.exists() || target.length() == 0L) {
             runCatching { target.writeBytes(pictureBytes) }
+        } else {
+            runCatching { target.setLastModified(System.currentTimeMillis()) }
         }
-        return if (target.exists()) Uri.fromFile(target).toString() else null
+        return if (target.exists() && target.length() > 0L) Uri.fromFile(target).toString() else null
     }
 
     private fun normalizeCodec(ext: String, mime: String?): String = when {

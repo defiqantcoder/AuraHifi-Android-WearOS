@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,6 +27,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.outlined.Album
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DragHandle
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.GraphicEq
@@ -52,13 +55,17 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -105,6 +112,8 @@ fun NowPlayingScreen(
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenSignalPath: () -> Unit,
     onSelectQueueIndex: (Int) -> Unit,
+    onReorderQueue: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
+    onRemoveFromQueue: (index: Int) -> Unit = {},
     onClearQueue: () -> Unit,
     onSelectSleepTimer: (SleepTimerPreset) -> Unit,
 ) {
@@ -558,12 +567,17 @@ fun NowPlayingScreen(
                         color = colors.onSurfaceVariant,
                     )
                 } else {
+                    val density = LocalDensity.current
+                    val rowHeightPx = with(density) { 48.dp.toPx() }
+                    val latestCount by rememberUpdatedState(queueTracks.size)
                     LazyColumn(
-                        modifier = Modifier.height(280.dp),
+                        modifier = Modifier.height(300.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        itemsIndexed(queueTracks) { idx, qTrack ->
+                        itemsIndexed(queueTracks, key = { idx, t -> "${t.id}_$idx" }) { idx, qTrack ->
                             val isCurrent = idx == currentQueueIndex
+                            var dragDelta by remember { mutableFloatStateOf(0f) }
+                            val currentIdx by rememberUpdatedState(idx)
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
                                 color = if (isCurrent) colors.surfaceActive else colors.surfaceRecessed,
@@ -578,9 +592,36 @@ fun NowPlayingScreen(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.DragHandle,
+                                        contentDescription = stringResource(R.string.cd_drag_reorder),
+                                        tint = colors.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .pointerInput(qTrack.id) {
+                                                detectVerticalDragGestures(
+                                                    onDragStart = { dragDelta = 0f },
+                                                    onDragEnd = { dragDelta = 0f },
+                                                    onDragCancel = { dragDelta = 0f },
+                                                    onVerticalDrag = { change, dragAmount ->
+                                                        change.consume()
+                                                        dragDelta += dragAmount
+                                                        val steps = (dragDelta / rowHeightPx).toInt()
+                                                        if (steps != 0) {
+                                                            val target = (currentIdx + steps).coerceIn(0, (latestCount - 1).coerceAtLeast(0))
+                                                            if (target != currentIdx) {
+                                                                onReorderQueue(currentIdx, target)
+                                                            }
+                                                            dragDelta -= steps * rowHeightPx
+                                                        }
+                                                    },
+                                                )
+                                            },
+                                    )
                                     Text(
                                         text = qTrack.title,
                                         style = MaterialTheme.typography.bodyMedium,
@@ -593,6 +634,14 @@ fun NowPlayingScreen(
                                         text = formatMs(qTrack.durationMs),
                                         style = mono.monoSm,
                                         color = colors.onSurfaceVariant,
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = stringResource(R.string.cd_remove_item),
+                                        tint = colors.onSurfaceVariant,
+                                        modifier = Modifier
+                                            .size(18.dp)
+                                            .clickable { onRemoveFromQueue(idx) },
                                     )
                                 }
                             }

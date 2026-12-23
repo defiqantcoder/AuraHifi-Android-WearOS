@@ -19,6 +19,17 @@ pub const USB_REQ_TYPE_CLASS_IFACE_IN: u8 = 0xA1;
 pub const USB_REQ_TYPE_STD_DEV_IN: u8 = 0x80;
 pub const USB_REQ_GET_DESCRIPTOR: u8 = 0x06;
 
+/// Linux `errno` values indicating USB device hot-unplug / gone.
+pub const ERRNO_ENXIO: i32 = 6;
+pub const ERRNO_ENODEV: i32 = 19;
+
+/// Returns true when an `ioctl` error code (positive or negated errno) indicates USB hot-unplug.
+#[inline]
+pub fn is_hot_unplug_errno(code: i32) -> bool {
+    let abs = code.abs();
+    abs == ERRNO_ENODEV || abs == ERRNO_ENXIO
+}
+
 /// Converts decibels (e.g., `-40.0 dB`) into UAC2 Q8.8 fixed-point signed 16-bit volume value.
 /// UAC2 specifies 1/256 dB increments (`0x8000` represents negative infinity / silence).
 pub fn db_to_uac2_q8_8(db: f32) -> i16 {
@@ -332,15 +343,24 @@ pub mod linux_usbfs {
         Ok(())
     }
 
+    fn ioctl_result(rc: i32) -> i32 {
+        if rc >= 0 {
+            rc
+        } else {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(1);
+            -err.abs()
+        }
+    }
+
     pub unsafe fn submit_urb(fd: i32, urb: *mut UsbDevFsUrb) -> i32 {
-        ioctl(fd, USBDEVFS_SUBMITURB, urb)
+        ioctl_result(ioctl(fd, USBDEVFS_SUBMITURB, urb))
     }
 
     pub unsafe fn discard_urb(fd: i32, urb: *mut UsbDevFsUrb) -> i32 {
-        ioctl(fd, USBDEVFS_DISCARDURB, urb)
+        ioctl_result(ioctl(fd, USBDEVFS_DISCARDURB, urb))
     }
 
     pub unsafe fn reap_urb_ndelay(fd: i32, urb_out: *mut *mut UsbDevFsUrb) -> i32 {
-        ioctl(fd, USBDEVFS_REAPURBNDELAY, urb_out)
+        ioctl_result(ioctl(fd, USBDEVFS_REAPURBNDELAY, urb_out))
     }
 }

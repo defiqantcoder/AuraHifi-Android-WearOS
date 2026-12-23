@@ -33,6 +33,24 @@ use sofa_hrtf::{parse_sofa_bytes, SofaHrtfRenderer};
 const MAX_SOFA_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum accepted interleaved samples per single JNI `processInterleavedF32` call.
 const MAX_PROCESS_SAMPLES: usize = 1024 * 1024;
+/// Safe chunk size (in stereo frames) for bounded in-place DSP processing.
+const PROCESS_CHUNK_FRAMES: usize = 4096;
+
+/// Validates JNI buffer dimensions before processing.
+/// Returns `None` if dimensions are non-positive, overflow, or exceed `MAX_PROCESS_SAMPLES`
+/// so oversized buffers return cleanly without partial-frame truncation.
+pub fn validate_process_sample_count(frame_count: JInt, channels: JInt) -> Option<usize> {
+    if frame_count <= 0 || channels <= 0 {
+        return None;
+    }
+    let frames = frame_count as usize;
+    let ch = channels as usize;
+    let total = frames.checked_mul(ch)?;
+    if total == 0 || total > MAX_PROCESS_SAMPLES {
+        return None;
+    }
+    Some(total)
+}
 
 /// Combined modular DSP engine for a single audio playback session.
 pub struct SpatialEngine {
@@ -149,31 +167,40 @@ impl SpatialEngine {
         Ok(resolved)
     }
 
-    /// Processes an interleaved stereo `f32` buffer in-place.
-    /// Non-stereo buffers (`channels != 2`) pass through untouched to avoid corrupting channel maps.
+    /// Processes an interleaved stereo `f32` buffer in-place in safe frame-aligned chunks.
+    /// Non-stereo buffers (`channels != 2`) or undersized slices pass through untouched
+    /// so audio frames are never partially processed or corrupted.
     #[inline]
     pub fn process_interleaved_f32(&mut self, samples: &mut [f32], frame_count: usize, channels: usize) {
         if !self.is_any_enabled() || channels != 2 || frame_count == 0 {
             return;
         }
-        let needed = frame_count.saturating_mul(2).min(samples.len());
-        let even = needed & !1;
-        if even == 0 {
+        let Some(needed) = frame_count.checked_mul(2) else {
+            return;
+        };
+        if needed == 0 || needed > samples.len() {
             return;
         }
-        let buf = &mut samples[..even];
 
-        // 1. 10-band Parametric EQ / AutoEQ (64-bit float internal precision)
-        if self.peq.is_enabled() {
-            self.peq.process_interleaved_f32(buf);
-        }
-        // 2. BS2B headphone crossfeed
-        if self.bs2b.is_enabled() {
-            self.bs2b.process_interleaved_f32(buf);
-        }
-        // 3. SADIE D1 SOFA HRTF binaural virtualizer
-        if self.hrtf.is_enabled() {
-            self.hrtf.process_stereo_interleaved(buf);
+        let mut offset = 0usize;
+        let max_chunk_samples = PROCESS_CHUNK_FRAMES * 2;
+        while offset < needed {
+            let chunk_end = (offset + max_chunk_samples).min(needed);
+            let buf = &mut samples[offset..chunk_end];
+
+            // 1. 10-band Parametric EQ / AutoEQ (64-bit float internal precision)
+            if self.peq.is_enabled() {
+                self.peq.process_interleaved_f32(buf);
+            }
+            // 2. BS2B headphone crossfeed
+            if self.bs2b.is_enabled() {
+                self.bs2b.process_interleaved_f32(buf);
+            }
+            // 3. SADIE D1 SOFA HRTF binaural virtualizer
+            if self.hrtf.is_enabled() {
+                self.hrtf.process_stereo_interleaved(buf);
+            }
+            offset = chunk_end;
         }
     }
 
@@ -378,17 +405,16 @@ pub unsafe extern "C" fn Java_com_vibeplay_core_audio_NativeSpatialBridge_native
     frame_count: JInt,
     channels: JInt,
 ) {
-    if frame_count <= 0 || channels <= 0 {
+    // Reject oversized or invalid requests cleanly rather than silently truncating frames.
+    let Some(requested) = validate_process_sample_count(frame_count, channels) else {
         return;
-    }
+    };
     let ch = channels as usize;
     let frames = frame_count as usize;
-    let requested = frames.saturating_mul(ch).min(MAX_PROCESS_SAMPLES);
-    if requested == 0 {
-        return;
-    }
     with_float_array_mut(env, samples, requested, |slice| {
-        let _ = with_engine(handle, |e| e.process_interleaved_f32(slice, frames, ch));
+        if slice.len() == requested {
+            let _ = with_engine(handle, |e| e.process_interleaved_f32(slice, frames, ch));
+        }
     });
 }
 
@@ -462,5 +488,46 @@ mod tests {
         let mut buf = original;
         engine.process_interleaved_f32(&mut buf, 1, 6);
         assert_eq!(buf, original);
+    }
+
+    #[test]
+    fn oversized_and_undersized_buffers_return_cleanly_without_partial_processing() {
+        assert_eq!(validate_process_sample_count(0, 2), None);
+        assert_eq!(validate_process_sample_count(-10, 2), None);
+        assert_eq!(validate_process_sample_count(1024, 0), None);
+        assert_eq!(validate_process_sample_count(i32::MAX, 2), None);
+        assert_eq!(
+            validate_process_sample_count((MAX_PROCESS_SAMPLES / 2 + 1) as JInt, 2),
+            None
+        );
+        assert_eq!(
+            validate_process_sample_count((MAX_PROCESS_SAMPLES / 2) as JInt, 2),
+            Some(MAX_PROCESS_SAMPLES)
+        );
+
+        let mut engine = SpatialEngine::new(48_000);
+        engine.set_bs2b(true, 1);
+
+        // Undersized slice must remain untouched (no partial processing)
+        let original = [0.5_f32, 0.0, 0.5, 0.0];
+        let mut short_buf = original;
+        engine.process_interleaved_f32(&mut short_buf, 4, 2);
+        assert_eq!(short_buf, original);
+
+        // Multi-chunk buffer (> PROCESS_CHUNK_FRAMES) processes all frames cleanly including the tail
+        let total_frames = PROCESS_CHUNK_FRAMES + 128;
+        let mut large_buf = vec![0.0_f32; total_frames * 2];
+        for frame in large_buf.chunks_exact_mut(2) {
+            frame[0] = 0.5;
+            frame[1] = 0.0;
+        }
+        engine.process_interleaved_f32(&mut large_buf, total_frames, 2);
+        let tail_right_energy: f32 = large_buf[(PROCESS_CHUNK_FRAMES * 2)..]
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(|x| x * x)
+            .sum();
+        assert!(tail_right_energy > 1e-4);
     }
 }

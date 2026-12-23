@@ -1,11 +1,16 @@
 package com.vibeplay.app.data
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import com.vibeplay.core.database.dao.LibraryDao
 import com.vibeplay.core.database.entity.AlbumEntity
 import com.vibeplay.core.database.entity.LyricsCacheEntity
 import com.vibeplay.core.database.entity.TrackEntity
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -14,9 +19,6 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
 
 data class EnrichResult(
     val success: Boolean,
@@ -27,6 +29,9 @@ data class EnrichResult(
 /**
  * Handles offline `.lrc` lyrics import, optional online lyrics fetching via lrclib.net,
  * and optional metadata/cover-art enrichment via MusicBrainz, Cover Art Archive, and Discogs.
+ *
+ * Uses targeted SQL `UPDATE` queries (never `INSERT OR REPLACE`) so existing tracks,
+ * artwork, playlists, and play history are never wiped by `ON DELETE CASCADE`.
  */
 class MetadataAndLyricsEnricher(
     private val context: Context,
@@ -34,6 +39,7 @@ class MetadataAndLyricsEnricher(
     private val secretStore: KeystoreSecretStore,
 ) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+    private val artCacheDir = File(context.applicationContext.cacheDir, "artwork").apply { mkdirs() }
 
     /**
      * Imports a local `.lrc` or plain-text lyrics file picked via SAF into Room `lyrics_cache`.
@@ -92,7 +98,7 @@ class MetadataAndLyricsEnricher(
                     append("&duration=").append(durSec)
                 }
             }
-            var body = httpGet(exactUrl, ua)?.second
+            val body = httpGet(exactUrl, ua)?.second
             var lyricText = body?.let { extractLrclibLyrics(it) }
 
             if (lyricText.isNullOrBlank()) {
@@ -135,25 +141,32 @@ class MetadataAndLyricsEnricher(
     /**
      * Enriches missing metadata fields (year, genre, artUri) on a single track using
      * MusicBrainz (+ Cover Art Archive) and/or Discogs if configured.
+     *
+     * Existing valid artwork and tags are NEVER overwritten. Remote cover art is downloaded
+     * and verified locally in cache before saving its `file://` URI.
      */
     suspend fun enrichTrackMetadata(
         track: TrackEntity,
         artistName: String,
         album: AlbumEntity?,
     ): EnrichResult = withContext(Dispatchers.IO) {
-        var newYear = track.year
-        var newGenre = track.genre
-        var newArtUri = track.artUri
+        val currentTrack = libraryDao.getTrackById(track.id) ?: track
+        var newYear = currentTrack.year
+        var newGenre = currentTrack.genre
+        val existingArt = currentTrack.artUri?.takeIf { it.isNotBlank() }
+            ?: album?.artUri?.takeIf { it.isNotBlank() }
+        var newArtUri = existingArt
         var updates = 0
         val sources = mutableListOf<String>()
 
         val mbContact = secretStore.getKey(ApiKeyProvider.MUSICBRAINZ).orEmpty()
         val mbUserAgent = ApiKeyTester.formatMusicBrainzUserAgent(mbContact)
+        val cacheArtKey = album?.id ?: currentTrack.albumId
 
         // 1. MusicBrainz recording lookup (works publicly with a proper User-Agent)
         runCatching {
             val q = buildString {
-                append("recording:\"").append(track.title.replace("\"", "")).append("\"")
+                append("recording:\"").append(currentTrack.title.replace("\"", "")).append("\"")
                 if (artistName.isNotBlank()) {
                     append(" AND artist:\"").append(artistName.replace("\"", "")).append("\"")
                 }
@@ -185,8 +198,9 @@ class MetadataAndLyricsEnricher(
                     val releaseMbid = release?.get("id")?.jsonPrimitive?.contentOrNull
                     if (newArtUri.isNullOrBlank() && !releaseMbid.isNullOrBlank()) {
                         val coverUrl = "https://coverartarchive.org/release/$releaseMbid/front-500"
-                        if (urlExists(coverUrl, mbUserAgent)) {
-                            newArtUri = coverUrl
+                        val cachedLocal = downloadAndVerifyArtwork(coverUrl, cacheArtKey, mbUserAgent)
+                        if (cachedLocal != null) {
+                            newArtUri = cachedLocal
                             updates++
                         }
                     }
@@ -199,7 +213,7 @@ class MetadataAndLyricsEnricher(
         val discogsToken = secretStore.getKey(ApiKeyProvider.DISCOGS)
         if (!discogsToken.isNullOrBlank() && (newYear == null || newGenre.isBlank() || newArtUri.isNullOrBlank())) {
             runCatching {
-                val q = listOf(artistName, album?.title ?: track.title)
+                val q = listOf(artistName, album?.title ?: currentTrack.title)
                     .filter { it.isNotBlank() }
                     .joinToString(" ")
                 val resp = httpGet(
@@ -231,8 +245,11 @@ class MetadataAndLyricsEnricher(
                             val cover = result["cover_image"]?.jsonPrimitive?.contentOrNull
                                 ?: result["thumb"]?.jsonPrimitive?.contentOrNull
                             if (!cover.isNullOrBlank() && !cover.endsWith("spacer.gif")) {
-                                newArtUri = cover
-                                updates++
+                                val cachedLocal = downloadAndVerifyArtwork(cover, cacheArtKey, mbUserAgent)
+                                if (cachedLocal != null) {
+                                    newArtUri = cachedLocal
+                                    updates++
+                                }
                             }
                         }
                         sources += "Discogs"
@@ -241,25 +258,25 @@ class MetadataAndLyricsEnricher(
             }
         }
 
+        val finalArt = currentTrack.artUri?.takeIf { it.isNotBlank() } ?: newArtUri
         if (updates > 0) {
-            libraryDao.upsertTracks(
-                listOf(
-                    track.copy(
-                        year = newYear,
-                        genre = newGenre,
-                        artUri = newArtUri,
-                    ),
-                ),
+            // Safe targeted UPDATE — never fires ON DELETE CASCADE!
+            libraryDao.updateTrackMetadata(
+                trackId = currentTrack.id,
+                year = newYear,
+                genre = newGenre,
+                artUri = finalArt,
             )
-            if (album != null && ((album.year == null && newYear != null) || (album.artUri.isNullOrBlank() && !newArtUri.isNullOrBlank()))) {
-                libraryDao.upsertAlbums(
-                    listOf(
-                        album.copy(
-                            year = album.year ?: newYear,
-                            artUri = album.artUri ?: newArtUri,
-                        ),
-                    ),
-                )
+            if (album != null) {
+                val safeAlbumYear = album.year ?: newYear
+                val safeAlbumArt = album.artUri?.takeIf { it.isNotBlank() } ?: newArtUri
+                if (safeAlbumYear != album.year || safeAlbumArt != album.artUri) {
+                    libraryDao.updateAlbumMetadata(
+                        albumId = album.id,
+                        year = safeAlbumYear,
+                        artUri = safeAlbumArt,
+                    )
+                }
             }
             EnrichResult(
                 success = true,
@@ -283,10 +300,15 @@ class MetadataAndLyricsEnricher(
     ): EnrichResult = withContext(Dispatchers.IO) {
         if (tracks.isEmpty()) return@withContext EnrichResult(false, "Album has no tracks")
         var totalUpdated = 0
+        var latestAlbum = album
         val sampleTracks = tracks.take(15)
         for (track in sampleTracks) {
-            val res = enrichTrackMetadata(track, artistName, album)
+            val res = enrichTrackMetadata(track, artistName, latestAlbum)
             totalUpdated += res.updatedFields
+            // Keep latestAlbum in sync so newly fetched artwork/year isn't re-fetched per track
+            if (res.updatedFields > 0) {
+                latestAlbum = libraryDao.getAllAlbumsOnce().firstOrNull { it.id == album.id } ?: latestAlbum
+            }
         }
         EnrichResult(
             success = true,
@@ -294,6 +316,32 @@ class MetadataAndLyricsEnricher(
             updatedFields = totalUpdated,
         )
     }
+
+    private fun downloadAndVerifyArtwork(
+        urlStr: String,
+        albumId: String,
+        userAgent: String,
+    ): String? = runCatching {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
+        conn.requestMethod = "GET"
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 8_000
+        conn.readTimeout = 8_000
+        conn.setRequestProperty("User-Agent", userAgent)
+        try {
+            if (conn.responseCode !in 200..299) return@runCatching null
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.size < 256) return@runCatching null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+            val target = File(artCacheDir, "${albumId}_enriched.jpg")
+            target.writeBytes(bytes)
+            Uri.fromFile(target).toString()
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrNull()
 
     private fun extractLrclibLyrics(rawJson: String): String? = runCatching {
         val obj = json.parseToJsonElement(rawJson).jsonObject
@@ -308,6 +356,7 @@ class MetadataAndLyricsEnricher(
     ): Pair<Int, String>? = runCatching {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection)
         conn.requestMethod = "GET"
+        conn.instanceFollowRedirects = true
         conn.connectTimeout = 8_000
         conn.readTimeout = 8_000
         conn.setRequestProperty("Accept", "application/json")
@@ -322,20 +371,6 @@ class MetadataAndLyricsEnricher(
             conn.disconnect()
         }
     }.getOrNull()
-
-    private fun urlExists(urlStr: String, userAgent: String): Boolean = runCatching {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
-        conn.requestMethod = "HEAD"
-        conn.instanceFollowRedirects = true
-        conn.connectTimeout = 5_000
-        conn.readTimeout = 5_000
-        conn.setRequestProperty("User-Agent", userAgent)
-        try {
-            conn.responseCode in 200..399
-        } finally {
-            conn.disconnect()
-        }
-    }.getOrDefault(false)
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
 }

@@ -35,6 +35,26 @@
     <string name="filter_playlists">Playlists</string>
     <string name="filter_smart_playlists">Smart Playlists</string>
     <string name="search_hint">Search tracks, artists, albums, genres…</string>
+    <string name="search_tracks_hint">Search tracks…</string>
+    <string name="search_albums_hint">Search albums…</string>
+    <string name="search_artists_hint">Search artists…</string>
+    <string name="search_album_artists_hint">Search album artists…</string>
+    <string name="search_genres_hint">Search genres…</string>
+    <string name="search_folders_hint">Search folders…</string>
+    <string name="search_favorites_hint">Search favorites…</string>
+    <string name="search_playlists_hint">Search playlists…</string>
+    <string name="action_shuffle_all">Shuffle All</string>
+    <string name="action_shuffle_albums">Shuffle Albums</string>
+    <string name="action_shuffle_artists">Shuffle Artists</string>
+    <string name="action_shuffle_album_artists">Shuffle Album Artists</string>
+    <string name="action_shuffle_genres">Shuffle Genres</string>
+    <string name="action_shuffle_favorites">Shuffle Favorites</string>
+    <string name="action_rescan">Rescan</string>
+    <string name="action_rescan_all">Rescan All Folders</string>
+    <string name="status_rescan_done">Rescan complete · %1$d tracks refreshed</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="cd_drag_reorder">Drag to reorder</string>
+    <string name="cd_remove_item">Remove item</string>
     <string name="sort_label_format">SORT: %1$s</string>
     <string name="sort_title">TITLE</string>
     <string name="sort_artist">ARTIST</string>
@@ -118,6 +138,14 @@
     <string name="diag_output_type_bt">Bluetooth</string>
     <string name="diag_output_type_wired">Wired Headset</string>
     <string name="diag_output_type_speaker">Internal Speaker</string>
+    <string name="signal_explain_title">Signal Path Mode</string>
+    <string name="signal_explain_direct_usb">Sends untouched PCM directly to your USB-C DAC over usbfs, bypassing the Android system mixer for bit-perfect output.</string>
+    <string name="signal_explain_android14">Uses Android 14+ bit-perfect USB AudioMixerAttributes so audio reaches your DAC without resampling or system effects.</string>
+    <string name="signal_explain_dsp">One or more audio add-ons (EQ, AutoEQ, BS2B, SOFA HRTF, or ReplayGain) are actively processing the audio stream.</string>
+    <string name="signal_explain_resampled">Android is converting the track sample rate to match your active output device (not bit-perfect).</string>
+    <string name="signal_explain_aaudio">Plays through Android’s standard low-latency AAudio path without an exclusive hardware bit-perfect lock.</string>
+    <string name="signal_explain_idle">Start playback to inspect the live sample rate, bit depth, and hardware transport path.</string>
+    <string name="cd_signal_mode_info">Explain signal path mode</string>
 
     <!-- Smart Playlists -->
     <string name="smart_nl_heading">NATURAL-LANGUAGE QUERY</string>
@@ -186,6 +214,10 @@
     <string name="addons_header_subtitle">Core stays bit-perfect and offline-first. Enable DSP or opt-in metadata extensions only when needed.</string>
     <string name="addons_badge_offline_safe">OFFLINE · LOCAL</string>
     <string name="addons_badge_network_opt_in">NETWORK · OPT-IN REQUIRED</string>
+    <string name="addons_badge_explain_title">Permission Badge</string>
+    <string name="addons_badge_explain_offline">Runs 100% on-device with zero internet access. Your library and audio never leave your phone.</string>
+    <string name="addons_badge_explain_network">Disabled by default. Only connects to the listed explicit hosts when you opt in and trigger a lookup.</string>
+    <string name="cd_badge_info">Explain add-on permission badge</string>
     <string name="action_audit_permissions">PERMISSIONS</string>
     <string name="dsp_bs2b_heading">BS2B CROSSFEED</string>
     <string name="dsp_sofa_heading">SADIE D1 SOFA HRTF</string>

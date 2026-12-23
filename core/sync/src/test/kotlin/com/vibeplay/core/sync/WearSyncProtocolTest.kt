@@ -73,4 +73,34 @@ class WearSyncProtocolTest {
         assertNull(WearSyncCodec.decodeOrNull<WearPlaybackState>(ByteArray(0)))
         assertNull(WearSyncCodec.decodeOrNull<WearPlaybackState>("{bad-json".toByteArray()))
     }
+
+    @Test
+    fun compactThumbnailFieldsRoundTripWithinDataLayerBudget() {
+        val tinyThumb = "AQIDBA==" // 4-byte sample base64
+        val state = WearPlaybackState(
+            trackId = "t1",
+            title = "Thumb Song",
+            artist = "Aura",
+            isPlaying = true,
+            isConnected = true,
+            thumbnailB64 = tinyThumb,
+        )
+        val encodedState = WearSyncCodec.encode(state)
+        assertTrue(encodedState.size < 16 * 1024)
+        assertEquals(tinyThumb, WearSyncCodec.decodeOrNull<WearPlaybackState>(encodedState)?.thumbnailB64)
+
+        val items = List(DataLayerWearSyncClient.MAX_BROWSE_THUMBS_PER_PAGE) { i ->
+            WearBrowseItem(
+                id = "al$i",
+                type = BrowseType.ALBUMS,
+                title = "Album $i",
+                subtitle = "Artist $i",
+                isPlayable = false,
+                thumbnailB64 = tinyThumb,
+            )
+        }
+        val encodedPage = WearSyncCodec.encode(LibraryPageResponse(items, items.size))
+        assertTrue("Encoded page must stay well under Wear 100 KB Data Layer cap", encodedPage.size < 64 * 1024)
+        assertEquals(tinyThumb, WearSyncCodec.decodeOrNull<LibraryPageResponse>(encodedPage)?.items?.first()?.thumbnailB64)
+    }
 }

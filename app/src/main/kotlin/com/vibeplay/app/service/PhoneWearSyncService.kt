@@ -1,14 +1,23 @@
 package com.vibeplay.app.service
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.net.Uri
+import android.util.Base64
 import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import com.vibeplay.app.VibePlayAppGraph
+import com.vibeplay.core.database.dao.LibraryDao
+import com.vibeplay.core.database.entity.PlaylistEntryEntity
+import com.vibeplay.core.database.entity.TrackEntity
+import com.vibeplay.core.model.SmartPlaylistQuery
 import com.vibeplay.core.sync.BrowseType
 import com.vibeplay.core.sync.DataLayerWearSyncClient
 import com.vibeplay.core.sync.LibraryPageRequest
@@ -23,14 +32,16 @@ import com.vibeplay.core.sync.WearOutputDevice
 import com.vibeplay.core.sync.WearPlaybackState
 import com.vibeplay.core.sync.WearSyncCodec
 import com.vibeplay.core.sync.WearSyncPaths
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
 /**
  * Phone-side Wearable Data Layer listener enabling phone-free browsing of
@@ -39,38 +50,49 @@ import kotlinx.coroutines.withContext
  */
 class PhoneWearSyncService : WearableListenerService() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + syncExceptionHandler)
 
     override fun onRequest(nodeId: String, path: String, data: ByteArray): Task<ByteArray> {
         val graph = VibePlayAppGraph.getInstance(applicationContext)
-        return runCatching {
-            val responseBytes = runBlocking(Dispatchers.IO) {
+
+        // Fast-path synchronous in-memory response without touching IO threads
+        if (path == WearSyncPaths.GET_OUTPUT_DEVICES) {
+            return runCatching {
+                val activeId = graph.dacMonitor.activeDevice.value?.id
+                val devices = graph.dacMonitor.devices.value.map { dev ->
+                    WearOutputDevice(
+                        id = dev.id,
+                        name = dev.name,
+                        typeLabel = dev.type.name,
+                        isActive = dev.id == activeId,
+                    )
+                }
+                Tasks.forResult(WearSyncCodec.encode(OutputDevicesResponse(devices)))
+            }.getOrElse { Tasks.forResult(ByteArray(0)) }
+        }
+
+        if (path != WearSyncPaths.GET_PLAYBACK_STATE && path != WearSyncPaths.GET_LIBRARY_PAGE) {
+            return Tasks.forResult(ByteArray(0))
+        }
+
+        val completion = TaskCompletionSource<ByteArray>()
+        scope.launch {
+            val responseBytes = runCatching {
                 when (path) {
                     WearSyncPaths.GET_PLAYBACK_STATE -> {
                         WearSyncCodec.encode(buildPlaybackStateSnapshot(graph))
                     }
                     WearSyncPaths.GET_LIBRARY_PAGE -> {
                         val req = WearSyncCodec.decodeOrNull<LibraryPageRequest>(data)
-                            ?: return@runBlocking WearSyncCodec.encode(LibraryPageResponse())
+                            ?: return@runCatching WearSyncCodec.encode(LibraryPageResponse())
                         WearSyncCodec.encode(queryLibraryPage(graph, req))
-                    }
-                    WearSyncPaths.GET_OUTPUT_DEVICES -> {
-                        val activeId = graph.dacMonitor.activeDevice.value?.id
-                        val devices = graph.dacMonitor.devices.value.map { dev ->
-                            WearOutputDevice(
-                                id = dev.id,
-                                name = dev.name,
-                                typeLabel = dev.type.name,
-                                isActive = dev.id == activeId,
-                            )
-                        }
-                        WearSyncCodec.encode(OutputDevicesResponse(devices))
                     }
                     else -> ByteArray(0)
                 }
-            }
-            Tasks.forResult(responseBytes)
-        }.getOrElse { Tasks.forResult(ByteArray(0)) }
+            }.getOrElse { ByteArray(0) }
+            completion.trySetResult(responseBytes)
+        }
+        return completion.task
     }
 
     override fun onMessageReceived(messageEvent: MessageEvent) {
@@ -114,14 +136,14 @@ class PhoneWearSyncService : WearableListenerService() {
                     BrowseType.ALBUMS -> req.contextId?.let { libDao.getTracksByAlbumOnce(it).map { t -> t.id } }
                     BrowseType.ARTISTS -> req.contextId?.let { libDao.getTracksByArtistOnce(it).map { t -> t.id } }
                     BrowseType.PLAYLISTS, BrowseType.SMART_PLAYLISTS ->
-                        req.contextId?.let { plDao.getPlaylistTracksOnce(it).map { t -> t.id } }
+                        req.contextId?.let { resolvePlaylistTracksSynced(graph, it).map { t -> t.id } }
                     BrowseType.FAVORITES -> libDao.getFavoriteTracksOnce().map { it.id }
                     else -> listOf(req.id)
                 }.orEmpty()
             }
             BrowseType.ALBUMS -> libDao.getTracksByAlbumOnce(req.id).map { it.id }
             BrowseType.ARTISTS -> libDao.getTracksByArtistOnce(req.id).map { it.id }
-            BrowseType.PLAYLISTS, BrowseType.SMART_PLAYLISTS -> plDao.getPlaylistTracksOnce(req.id).map { it.id }
+            BrowseType.PLAYLISTS, BrowseType.SMART_PLAYLISTS -> resolvePlaylistTracksSynced(graph, req.id).map { it.id }
             BrowseType.QUEUE -> graph.queueManager.state.value.trackIds
         }
 
@@ -166,123 +188,319 @@ class PhoneWearSyncService : WearableListenerService() {
         audioManager.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, 0)
     }
 
+    private suspend fun loadArtistNamesForIds(
+        libDao: LibraryDao,
+        artistIds: Collection<String>,
+    ): Map<String, String> {
+        val distinct = artistIds.filter { it.isNotBlank() }.distinct()
+        if (distinct.isEmpty()) return emptyMap()
+        return libDao.getArtistsByIds(distinct).associate { it.id to it.name }
+    }
+
     private suspend fun queryLibraryPage(
         graph: VibePlayAppGraph,
         req: LibraryPageRequest,
     ): LibraryPageResponse {
         val libDao = graph.database.libraryDao()
         val plDao = graph.database.playlistDao()
-        val artistsById = libDao.getAllArtistsOnce().associateBy { it.id }
-        val q = req.query?.lowercase()
+        val limit = req.limit.coerceIn(1, 100)
+        val offset = req.offset.coerceAtLeast(0)
+        val trimmedQuery = req.query?.trim()?.takeIf { it.isNotEmpty() }
+        val queryPattern = trimmedQuery?.let { "%$it%" }
 
-        val allItems: List<WearBrowseItem> = when (req.type) {
+        return when (req.type) {
             BrowseType.SONGS -> {
-                val tracks = when {
-                    req.parentId?.startsWith("album:") == true ->
-                        libDao.getTracksByAlbumOnce(req.parentId!!.removePrefix("album:"))
-                    req.parentId?.startsWith("artist:") == true ->
-                        libDao.getTracksByArtistOnce(req.parentId!!.removePrefix("artist:"))
-                    req.parentId?.startsWith("playlist:") == true ->
-                        plDao.getPlaylistTracksOnce(req.parentId!!.removePrefix("playlist:"))
-                    else -> libDao.getAllTracksOnce()
-                }
-                tracks.map { t ->
-                    WearBrowseItem(
-                        id = t.id,
-                        type = BrowseType.SONGS,
-                        title = t.title,
-                        subtitle = artistsById[t.artistId]?.name.orEmpty(),
-                        isPlayable = true,
-                        badgeText = "${t.codec ?: "PCM"} · ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}",
+                val parent = req.parentId
+                if (parent.isNullOrBlank()) {
+                    val total = libDao.countTracks(queryPattern)
+                    val tracks = libDao.getTracksPage(queryPattern, limit, offset)
+                    val artistNames = loadArtistNamesForIds(libDao, tracks.map { it.artistId })
+                    LibraryPageResponse(
+                        items = tracks.mapIndexed { idx, t ->
+                            WearBrowseItem(
+                                id = t.id,
+                                type = BrowseType.SONGS,
+                                title = t.title,
+                                subtitle = artistNames[t.artistId].orEmpty(),
+                                isPlayable = true,
+                                badgeText = "${t.codec ?: "PCM"} · ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}",
+                                thumbnailB64 = if (idx < DataLayerWearSyncClient.MAX_BROWSE_THUMBS_PER_PAGE) {
+                                    encodeCompactThumbnail(graph.appContext, t.artUri, 48, DataLayerWearSyncClient.MAX_BROWSE_THUMB_BYTES)
+                                } else null,
+                            )
+                        },
+                        totalCount = total,
                     )
-                }
-            }
-            BrowseType.FAVORITES -> {
-                libDao.getFavoriteTracksOnce().map { t ->
-                    WearBrowseItem(
-                        id = t.id,
-                        type = BrowseType.FAVORITES,
-                        title = t.title,
-                        subtitle = artistsById[t.artistId]?.name.orEmpty(),
-                        isPlayable = true,
-                        badgeText = "${t.codec ?: "PCM"} · ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}",
-                    )
-                }
-            }
-            BrowseType.ARTISTS -> {
-                libDao.getAllArtistsOnce().map { a ->
-                    WearBrowseItem(
-                        id = a.id,
-                        type = BrowseType.ARTISTS,
-                        title = a.name,
-                        subtitle = "${a.trackCount}",
-                        isPlayable = false,
-                    )
-                }
-            }
-            BrowseType.ALBUMS -> {
-                val albums = if (!req.parentId.isNullOrBlank()) {
-                    libDao.getAllAlbumsOnce().filter { it.artistId == req.parentId }
                 } else {
-                    libDao.getAllAlbumsOnce()
-                }
-                albums.map { al ->
-                    WearBrowseItem(
-                        id = al.id,
-                        type = BrowseType.ALBUMS,
-                        title = al.title,
-                        subtitle = artistsById[al.artistId]?.name.orEmpty(),
-                        isPlayable = false,
+                    val scopedTracks = when {
+                        parent.startsWith("album:") ->
+                            libDao.getTracksByAlbumOnce(parent.removePrefix("album:"))
+                        parent.startsWith("artist:") ->
+                            libDao.getTracksByArtistOnce(parent.removePrefix("artist:"))
+                        parent.startsWith("playlist:") ->
+                            resolvePlaylistTracksSynced(graph, parent.removePrefix("playlist:"))
+                        else -> emptyList()
+                    }
+                    val artistNames = loadArtistNamesForIds(libDao, scopedTracks.map { it.artistId })
+                    val allItems = scopedTracks.mapIndexed { idx, t ->
+                        WearBrowseItem(
+                            id = t.id,
+                            type = BrowseType.SONGS,
+                            title = t.title,
+                            subtitle = artistNames[t.artistId].orEmpty(),
+                            isPlayable = true,
+                            badgeText = "${t.codec ?: "PCM"} · ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}",
+                            thumbnailB64 = if (idx < DataLayerWearSyncClient.MAX_BROWSE_THUMBS_PER_PAGE) {
+                                encodeCompactThumbnail(graph.appContext, t.artUri, 48, DataLayerWearSyncClient.MAX_BROWSE_THUMB_BYTES)
+                            } else null,
+                        )
+                    }
+                    val filtered = filterItems(allItems, trimmedQuery)
+                    LibraryPageResponse(
+                        items = filtered.drop(offset).take(limit),
+                        totalCount = filtered.size,
                     )
                 }
             }
-            BrowseType.PLAYLISTS -> {
-                plDao.getAllPlaylistsOnce().filter { !it.isSmart }.map { p ->
-                    WearBrowseItem(
-                        id = p.id,
-                        type = BrowseType.PLAYLISTS,
-                        title = p.name,
-                        subtitle = "PLAYLIST",
-                        isPlayable = false,
-                    )
-                }
-            }
-            BrowseType.SMART_PLAYLISTS -> {
-                plDao.getAllPlaylistsOnce().filter { it.isSmart }.map { p ->
-                    WearBrowseItem(
-                        id = p.id,
-                        type = BrowseType.SMART_PLAYLISTS,
-                        title = p.name,
-                        subtitle = "SMART",
-                        isPlayable = false,
-                    )
-                }
-            }
-            BrowseType.QUEUE -> {
-                val tracksById = libDao.getAllTracksOnce().associateBy { it.id }
-                graph.queueManager.state.value.trackIds.mapNotNull { id ->
-                    val t = tracksById[id] ?: return@mapNotNull null
-                    WearBrowseItem(
-                        id = t.id,
-                        type = BrowseType.SONGS,
-                        title = t.title,
-                        subtitle = artistsById[t.artistId]?.name.orEmpty(),
-                        isPlayable = true,
-                    )
-                }
-            }
-        }
 
-        val filtered = if (q.isNullOrBlank()) {
-            allItems
-        } else {
-            allItems.filter { it.title.lowercase().contains(q) || it.subtitle.lowercase().contains(q) }
+            BrowseType.FAVORITES -> {
+                val total = libDao.countFavoriteTracks(queryPattern)
+                val tracks = libDao.getFavoriteTracksPage(queryPattern, limit, offset)
+                val artistNames = loadArtistNamesForIds(libDao, tracks.map { it.artistId })
+                LibraryPageResponse(
+                    items = tracks.map { t ->
+                        WearBrowseItem(
+                            id = t.id,
+                            type = BrowseType.FAVORITES,
+                            title = t.title,
+                            subtitle = artistNames[t.artistId].orEmpty(),
+                            isPlayable = true,
+                            badgeText = "${t.codec ?: "PCM"} · ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}",
+                        )
+                    },
+                    totalCount = total,
+                )
+            }
+
+            BrowseType.ARTISTS -> {
+                val total = libDao.countArtists(queryPattern)
+                val artists = libDao.getArtistsPage(queryPattern, limit, offset)
+                LibraryPageResponse(
+                    items = artists.map { a ->
+                        WearBrowseItem(
+                            id = a.id,
+                            type = BrowseType.ARTISTS,
+                            title = a.name,
+                            subtitle = "${a.trackCount}",
+                            isPlayable = false,
+                        )
+                    },
+                    totalCount = total,
+                )
+            }
+
+            BrowseType.ALBUMS -> {
+                val artistFilter = req.parentId?.takeIf { it.isNotBlank() }
+                val total = libDao.countAlbums(artistFilter, queryPattern)
+                val albums = libDao.getAlbumsPage(artistFilter, queryPattern, limit, offset)
+                val artistNames = loadArtistNamesForIds(libDao, albums.map { it.artistId })
+                LibraryPageResponse(
+                    items = albums.mapIndexed { idx, al ->
+                        WearBrowseItem(
+                            id = al.id,
+                            type = BrowseType.ALBUMS,
+                            title = al.title,
+                            subtitle = artistNames[al.artistId].orEmpty(),
+                            isPlayable = false,
+                            thumbnailB64 = if (idx < DataLayerWearSyncClient.MAX_BROWSE_THUMBS_PER_PAGE) {
+                                encodeCompactThumbnail(graph.appContext, al.artUri, 48, DataLayerWearSyncClient.MAX_BROWSE_THUMB_BYTES)
+                            } else null,
+                        )
+                    },
+                    totalCount = total,
+                )
+            }
+
+            BrowseType.PLAYLISTS -> {
+                val total = plDao.countPlaylists(isSmart = false, queryPattern = queryPattern)
+                val playlists = plDao.getPlaylistsPage(isSmart = false, queryPattern = queryPattern, limit = limit, offset = offset)
+                LibraryPageResponse(
+                    items = playlists.map { p ->
+                        WearBrowseItem(
+                            id = p.id,
+                            type = BrowseType.PLAYLISTS,
+                            title = p.name,
+                            subtitle = "PLAYLIST",
+                            isPlayable = false,
+                        )
+                    },
+                    totalCount = total,
+                )
+            }
+
+            BrowseType.SMART_PLAYLISTS -> {
+                val total = plDao.countPlaylists(isSmart = true, queryPattern = queryPattern)
+                val playlists = plDao.getPlaylistsPage(isSmart = true, queryPattern = queryPattern, limit = limit, offset = offset)
+                LibraryPageResponse(
+                    items = playlists.map { p ->
+                        WearBrowseItem(
+                            id = p.id,
+                            type = BrowseType.SMART_PLAYLISTS,
+                            title = p.name,
+                            subtitle = "SMART",
+                            isPlayable = false,
+                        )
+                    },
+                    totalCount = total,
+                )
+            }
+
+            BrowseType.QUEUE -> {
+                val queueIds = graph.queueManager.state.value.trackIds
+                if (queueIds.isEmpty()) {
+                    LibraryPageResponse(items = emptyList(), totalCount = 0)
+                } else if (trimmedQuery == null) {
+                    val pageIds = queueIds.drop(offset).take(limit)
+                    val tracksById = if (pageIds.isEmpty()) emptyMap() else libDao.getTracksByIds(pageIds).associateBy { it.id }
+                    val artistNames = loadArtistNamesForIds(libDao, tracksById.values.map { it.artistId })
+                    LibraryPageResponse(
+                        items = pageIds.mapNotNull { id ->
+                            val t = tracksById[id] ?: return@mapNotNull null
+                            WearBrowseItem(
+                                id = t.id,
+                                type = BrowseType.SONGS,
+                                title = t.title,
+                                subtitle = artistNames[t.artistId].orEmpty(),
+                                isPlayable = true,
+                            )
+                        },
+                        totalCount = queueIds.size,
+                    )
+                } else {
+                    val tracksById = libDao.getTracksByIds(queueIds.distinct()).associateBy { it.id }
+                    val artistNames = loadArtistNamesForIds(libDao, tracksById.values.map { it.artistId })
+                    val allItems = queueIds.mapNotNull { id ->
+                        val t = tracksById[id] ?: return@mapNotNull null
+                        WearBrowseItem(
+                            id = t.id,
+                            type = BrowseType.SONGS,
+                            title = t.title,
+                            subtitle = artistNames[t.artistId].orEmpty(),
+                            isPlayable = true,
+                        )
+                    }
+                    val filtered = filterItems(allItems, trimmedQuery)
+                    LibraryPageResponse(
+                        items = filtered.drop(offset).take(limit),
+                        totalCount = filtered.size,
+                    )
+                }
+            }
         }
-        val page = filtered.drop(req.offset.coerceAtLeast(0)).take(req.limit.coerceIn(1, 100))
-        return LibraryPageResponse(items = page, totalCount = filtered.size)
+    }
+
+    private fun filterItems(items: List<WearBrowseItem>, query: String?): List<WearBrowseItem> {
+        if (query.isNullOrBlank()) return items
+        val needle = query.lowercase()
+        return items.filter { it.title.lowercase().contains(needle) || it.subtitle.lowercase().contains(needle) }
     }
 
     companion object {
+        private val smartRuleJson = Json { ignoreUnknownKeys = true; isLenient = true }
+        private val syncExceptionHandler = CoroutineExceptionHandler { _, _ ->
+            // Keep background Wear Data Layer sync failures isolated from app crashes.
+        }
+        private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + syncExceptionHandler)
+
+        /**
+         * Resolves playlist tracks, re-executing [com.vibeplay.core.database.RoomSmartPlaylistEngine.execute]
+         * for smart playlists and keeping Room `playlist_entries` synchronized with live matches.
+         */
+        private suspend fun resolvePlaylistTracksSynced(
+            graph: VibePlayAppGraph,
+            playlistId: String,
+        ): List<TrackEntity> {
+            val plDao = graph.database.playlistDao()
+            val libDao = graph.database.libraryDao()
+            val playlist = plDao.getPlaylistById(playlistId)
+            if (playlist != null && playlist.isSmart) {
+                val query = playlist.ruleJson?.takeIf { it.isNotBlank() }?.let { raw ->
+                    runCatching { smartRuleJson.decodeFromString(SmartPlaylistQuery.serializer(), raw) }.getOrNull()
+                } ?: playlist.naturalQuery?.takeIf { it.isNotBlank() }?.let { nl ->
+                    graph.smartPlaylistEngine.parseNaturalLanguage(nl)
+                }
+                if (query != null) {
+                    val matchedIds = graph.smartPlaylistEngine.execute(query)
+                    val existingEntries = plDao.getPlaylistTracksOnce(playlistId).map { it.id }
+                    if (matchedIds != existingEntries) {
+                        plDao.clearPlaylistEntries(playlistId)
+                        if (matchedIds.isNotEmpty()) {
+                            plDao.insertPlaylistEntries(
+                                matchedIds.mapIndexed { idx, tid ->
+                                    PlaylistEntryEntity(playlistId = playlistId, trackId = tid, position = idx)
+                                },
+                            )
+                        }
+                    }
+                    if (matchedIds.isEmpty()) return emptyList()
+                    val byId = libDao.getTracksByIds(matchedIds).associateBy { it.id }
+                    return matchedIds.mapNotNull { byId[it] }
+                }
+            }
+            return plDao.getPlaylistTracksOnce(playlistId)
+        }
+
+        /**
+         * Downsamples and JPEG-compresses local artwork to fit strict Wear Data Layer budgets.
+         */
+        private fun encodeCompactThumbnail(
+            context: Context,
+            artUri: String?,
+            targetPx: Int,
+            maxBytes: Int,
+        ): String? {
+            if (artUri.isNullOrBlank() || artUri.startsWith("http://") || artUri.startsWith("https://")) {
+                return null
+            }
+            return runCatching {
+                val uri = Uri.parse(artUri)
+                val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: return@runCatching null
+                if (rawBytes.isEmpty()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                var sample = 1
+                while ((bounds.outWidth / sample) > targetPx * 2 && (bounds.outHeight / sample) > targetPx * 2) {
+                    sample *= 2
+                }
+                val decoded = BitmapFactory.decodeByteArray(
+                    rawBytes,
+                    0,
+                    rawBytes.size,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.RGB_565
+                    },
+                ) ?: return@runCatching null
+                val scaled = Bitmap.createScaledBitmap(decoded, targetPx, targetPx, true)
+                if (scaled !== decoded) decoded.recycle()
+                try {
+                    for (quality in intArrayOf(60, 45, 30)) {
+                        val baos = ByteArrayOutputStream()
+                        scaled.compress(Bitmap.CompressFormat.JPEG, quality, baos)
+                        val compressed = baos.toByteArray()
+                        if (compressed.size <= maxBytes) {
+                            return@runCatching Base64.encodeToString(compressed, Base64.NO_WRAP)
+                        }
+                    }
+                    null
+                } finally {
+                    scaled.recycle()
+                }
+            }.getOrNull()
+        }
+
         suspend fun buildPlaybackStateSnapshot(graph: VibePlayAppGraph): WearPlaybackState {
             val qState = graph.queueManager.state.value
             val currentId = qState.currentTrackId
@@ -296,6 +514,12 @@ class PhoneWearSyncService : WearableListenerService() {
             } else {
                 ""
             }
+            val thumb = encodeCompactThumbnail(
+                context = graph.appContext,
+                artUri = track?.artUri,
+                targetPx = 96,
+                maxBytes = DataLayerWearSyncClient.MAX_NOW_PLAYING_THUMB_BYTES,
+            )
             return WearPlaybackState(
                 trackId = currentId,
                 title = track?.title.orEmpty(),
@@ -310,6 +534,7 @@ class PhoneWearSyncService : WearableListenerService() {
                 formatBadge = badge,
                 isBitPerfect = sig?.isBitPerfect == true,
                 isConnected = true,
+                thumbnailB64 = thumb,
             )
         }
 
@@ -333,7 +558,7 @@ class PhoneWearSyncService : WearableListenerService() {
          */
         fun launchWearCompanion(context: Context) {
             val appCtx = context.applicationContext
-            CoroutineScope(Dispatchers.IO).launch {
+            syncScope.launch {
                 val nodes = runCatching {
                     Wearable.getNodeClient(appCtx).connectedNodes.await()
                 }.getOrDefault(emptyList())
@@ -366,7 +591,8 @@ class PhoneWearSyncService : WearableListenerService() {
         private const val KEY_AUTO_LAUNCH_WEAR = "auto_launch_wear"
 
         fun publishPlaybackState(context: Context, graph: VibePlayAppGraph) {
-            CoroutineScope(Dispatchers.IO).launch {
+            val appCtx = context.applicationContext
+            syncScope.launch {
                 runCatching {
                     val snapshot = buildPlaybackStateSnapshot(graph)
                     val request = PutDataMapRequest.create(WearSyncPaths.PLAYBACK_STATE).apply {
@@ -376,7 +602,7 @@ class PhoneWearSyncService : WearableListenerService() {
                         )
                         dataMap.putLong("ts", System.currentTimeMillis())
                     }.asPutDataRequest().setUrgent()
-                    Wearable.getDataClient(context.applicationContext).putDataItem(request)
+                    Wearable.getDataClient(appCtx).putDataItem(request)
                 }
             }
         }

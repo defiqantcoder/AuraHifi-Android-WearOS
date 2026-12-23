@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
@@ -61,6 +62,7 @@ fun AddOnsScreen(
 
     var auditManifest by remember { mutableStateOf<AddonManifest?>(null) }
     var pendingEnableManifest by remember { mutableStateOf<AddonManifest?>(null) }
+    var explainNetworkBadge by remember { mutableStateOf<Boolean?>(null) }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -133,15 +135,29 @@ fun AddOnsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(
-                            text = if (needsNetwork) {
-                                stringResource(R.string.addons_badge_network_opt_in)
-                            } else {
-                                stringResource(R.string.addons_badge_offline_safe)
-                            },
-                            style = mono.monoSm,
-                            color = if (needsNetwork) colors.signalAmber else colors.phosphorMint,
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clickable { explainNetworkBadge = needsNetwork }
+                                .padding(vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = if (needsNetwork) {
+                                    stringResource(R.string.addons_badge_network_opt_in)
+                                } else {
+                                    stringResource(R.string.addons_badge_offline_safe)
+                                },
+                                style = mono.monoSm,
+                                color = if (needsNetwork) colors.signalAmber else colors.phosphorMint,
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = stringResource(R.string.cd_badge_info),
+                                tint = if (needsNetwork) colors.signalAmber else colors.phosphorMint,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -394,6 +410,41 @@ fun AddOnsScreen(
             dismissButton = {
                 TextButton(onClick = { pendingEnableManifest = null }) {
                     Text(stringResource(R.string.action_cancel))
+                }
+            },
+        )
+    }
+
+    explainNetworkBadge?.let { isNetwork ->
+        AlertDialog(
+            onDismissRequest = { explainNetworkBadge = null },
+            containerColor = colors.surfaceElevated,
+            title = { Text(stringResource(R.string.addons_badge_explain_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (isNetwork) {
+                            stringResource(R.string.addons_badge_network_opt_in)
+                        } else {
+                            stringResource(R.string.addons_badge_offline_safe)
+                        },
+                        style = mono.monoMd,
+                        color = if (isNetwork) colors.signalAmber else colors.phosphorMint,
+                    )
+                    Text(
+                        text = if (isNetwork) {
+                            stringResource(R.string.addons_badge_explain_network)
+                        } else {
+                            stringResource(R.string.addons_badge_explain_offline)
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { explainNetworkBadge = null }) {
+                    Text(stringResource(R.string.action_close), color = colors.signalAmber)
                 }
             },
         )
