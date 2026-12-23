@@ -101,7 +101,7 @@ class AndroidDacMonitor(
                     if (detachedId != null && activeDirectSession?.deviceId == detachedId) {
                         closeDirectUsbSession()
                         onOutputDisconnected("USB DAC detached: ${detached.productName ?: detached.deviceName}")
-                    } else if (detached != null && isUsbAudioDevice(detached)) {
+                    } else if (detachedId != null && _activeDevice.value?.id == detachedId) {
                         onOutputDisconnected("USB DAC detached: ${detached.productName ?: detached.deviceName}")
                     }
                     refresh()

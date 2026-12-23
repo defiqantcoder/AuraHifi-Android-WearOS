@@ -54,6 +54,7 @@ internal class VibePlayPcmBridgeProcessor(
 
     private var scratchFloats = FloatArray(0)
     private var scratchPcmBytes = ByteArray(0)
+    private var scratchPackedUsb = ByteArray(0)
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val addons = activeDspAddons()
@@ -157,7 +158,15 @@ internal class VibePlayPcmBridgeProcessor(
         }
 
         if (directSession != null) {
-            NativeUac2Bridge.writePcm(directSession.nativeSessionHandle, scratchPcmBytes, remaining)
+            val encodedBytes = packPcmForUsbSession(
+                src = scratchPcmBytes,
+                srcLen = remaining,
+                srcEncoding = inputAudioFormat.encoding,
+                targetBitDepth = directSession.bitDepth,
+            )
+            if (encodedBytes.second > 0) {
+                NativeUac2Bridge.writePcm(directSession.nativeSessionHandle, encodedBytes.first, encodedBytes.second)
+            }
             // Keep system AudioTrack silent while direct USB DAC owns playback exclusively
             for (i in 0 until remaining) {
                 outBuf.put(0)
@@ -166,6 +175,90 @@ internal class VibePlayPcmBridgeProcessor(
             outBuf.put(scratchPcmBytes, 0, remaining)
         }
         outBuf.flip()
+    }
+
+    /**
+     * Converts ExoPlayer's decoded PCM encoding into the exact little-endian subslot bit depth
+     * negotiated by the direct UAC2 alt setting so audio never plays fast/garbled/skipping.
+     */
+    private fun packPcmForUsbSession(
+        src: ByteArray,
+        srcLen: Int,
+        srcEncoding: Int,
+        targetBitDepth: Int,
+    ): Pair<ByteArray, Int> {
+        val targetBytesPerSample = when (targetBitDepth) {
+            16 -> 2
+            32 -> 4
+            else -> 3
+        }
+        val srcBytesPerSample = when (srcEncoding) {
+            C.ENCODING_PCM_16BIT -> 2
+            C.ENCODING_PCM_24BIT -> 3
+            C.ENCODING_PCM_32BIT, C.ENCODING_PCM_FLOAT -> 4
+            else -> return src to srcLen
+        }
+        if (srcBytesPerSample == targetBytesPerSample && srcEncoding != C.ENCODING_PCM_FLOAT) {
+            return src to srcLen
+        }
+        val sampleCount = srcLen / srcBytesPerSample
+        val outLen = sampleCount * targetBytesPerSample
+        if (scratchPackedUsb.size < outLen) {
+            scratchPackedUsb = ByteArray(outLen)
+        }
+        var srcOff = 0
+        var dstOff = 0
+        for (i in 0 until sampleCount) {
+            val s32: Int = when (srcEncoding) {
+                C.ENCODING_PCM_16BIT -> {
+                    val lo = src[srcOff].toInt() and 0xFF
+                    val hi = src[srcOff + 1].toInt()
+                    ((hi shl 8) or lo) shl 16
+                }
+                C.ENCODING_PCM_24BIT -> {
+                    val b0 = src[srcOff].toInt() and 0xFF
+                    val b1 = src[srcOff + 1].toInt() and 0xFF
+                    val b2 = src[srcOff + 2].toInt()
+                    ((b2 shl 16) or (b1 shl 8) or b0) shl 8
+                }
+                C.ENCODING_PCM_32BIT -> {
+                    (src[srcOff].toInt() and 0xFF) or
+                        ((src[srcOff + 1].toInt() and 0xFF) shl 8) or
+                        ((src[srcOff + 2].toInt() and 0xFF) shl 16) or
+                        (src[srcOff + 3].toInt() shl 24)
+                }
+                else -> {
+                    val bits = (src[srcOff].toInt() and 0xFF) or
+                        ((src[srcOff + 1].toInt() and 0xFF) shl 8) or
+                        ((src[srcOff + 2].toInt() and 0xFF) shl 16) or
+                        (src[srcOff + 3].toInt() shl 24)
+                    val f = Float.fromBits(bits).coerceIn(-1.0f, 1.0f)
+                    (f.toDouble() * 2_147_483_647.0).toInt()
+                }
+            }
+            srcOff += srcBytesPerSample
+            when (targetBytesPerSample) {
+                2 -> {
+                    val s16 = s32 ushr 16
+                    scratchPackedUsb[dstOff] = (s16 and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 1] = ((s16 ushr 8) and 0xFF).toByte()
+                }
+                3 -> {
+                    val s24 = s32 ushr 8
+                    scratchPackedUsb[dstOff] = (s24 and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 1] = ((s24 ushr 8) and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 2] = ((s24 ushr 16) and 0xFF).toByte()
+                }
+                else -> {
+                    scratchPackedUsb[dstOff] = (s32 and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 1] = ((s32 ushr 8) and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 2] = ((s32 ushr 16) and 0xFF).toByte()
+                    scratchPackedUsb[dstOff + 3] = ((s32 ushr 24) and 0xFF).toByte()
+                }
+            }
+            dstOff += targetBytesPerSample
+        }
+        return scratchPackedUsb to outLen
     }
 
     override fun onFlush() {
@@ -216,6 +309,7 @@ class VibePlayAudioEngine(
     override val signalPath: StateFlow<SignalPath?> = _signalPath.asStateFlow()
 
     @Volatile private var exclusiveModeEnabled: Boolean = true
+    @Volatile private var experimentalDirectUsbfsEnabled: Boolean = false
     @Volatile private var android14BitPerfectActive: Boolean = false
     @Volatile private var replayGainMode: ReplayGainMode = ReplayGainMode.OFF
     @Volatile private var crossfadeDurationSec: Int = 0
@@ -270,6 +364,7 @@ class VibePlayAudioEngine(
         player = ExoPlayer.Builder(appContext, renderersFactory)
             .setAudioAttributes(audioAttrs, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 
         player.addListener(
@@ -346,7 +441,26 @@ class VibePlayAudioEngine(
     suspend fun loadTrack(track: Track, autoPlay: Boolean = true) {
         currentTrack = track
         reconcileHardwareRouting()
-        load(track.id, track.uri, autoPlay)
+        val metadataBuilder = androidx.media3.common.MediaMetadata.Builder()
+            .setTitle(track.title)
+            .setArtist(track.artistName)
+            .setAlbumTitle(track.albumTitle)
+            .setGenre(track.genre)
+            .setTrackNumber(track.trackNumber)
+        track.artUri?.takeIf { it.isNotBlank() }?.let {
+            metadataBuilder.setArtworkUri(Uri.parse(it))
+        }
+        val mediaItem = MediaItem.Builder()
+            .setMediaId(track.id)
+            .setUri(Uri.parse(track.uri))
+            .setMediaMetadata(metadataBuilder.build())
+            .build()
+        player.setMediaItem(mediaItem)
+        player.prepare()
+        if (autoPlay) {
+            player.play()
+        }
+        refreshSignalPath()
     }
 
     override suspend fun load(trackId: String, uri: String, autoPlay: Boolean) {
@@ -422,6 +536,22 @@ class VibePlayAudioEngine(
         return true
     }
 
+    /**
+     * Controls whether experimental raw `usbfs` FD takeover is attempted for USB DACs.
+     * Defaults to `false` so Android 14+ `AudioMixerAttributes` bit-perfect routing (and
+     * glitch-free system USB audio) handles DACs reliably without skipping.
+     */
+    fun setExperimentalDirectUsbfs(enabled: Boolean) {
+        experimentalDirectUsbfsEnabled = enabled
+        if (!enabled) {
+            dacMonitor.closeDirectUsbSession()
+        }
+        reconcileHardwareRouting()
+        refreshSignalPath()
+    }
+
+    fun isExperimentalDirectUsbfsEnabled(): Boolean = experimentalDirectUsbfsEnabled
+
     fun onHardwareDisconnected() {
         player.pause()
         dacMonitor.closeDirectUsbSession()
@@ -487,19 +617,22 @@ class VibePlayAudioEngine(
             return
         }
 
-        // Priority 1: Direct UAC2 FD transport via :native:uac2-transport
-        if (active.isUsbPermissionGranted && NativeUac2Bridge.isNativeLoaded) {
-            val session = dacMonitor.openDirectUsbSession(active.id, targetRate, targetBits)
-            if (session != null) {
-                android14BitPerfectActive = false
-                return
-            }
-        }
-
-        // Priority 2: Android 14+ AudioMixerAttributes bit-perfect USB path
+        // Priority 1: Android 14+ AudioMixerAttributes bit-perfect USB path (glitch-free, zero skipping!)
         val audioInfo = dacMonitor.findAudioDeviceInfo(active.id)
-        android14BitPerfectActive =
-            mixerConfigurator.tryEnableBitPerfect(audioInfo, targetRate, targetBits)
+        val a14Ok = mixerConfigurator.tryEnableBitPerfect(audioInfo, targetRate, targetBits)
+        if (a14Ok) {
+            dacMonitor.closeDirectUsbSession()
+            android14BitPerfectActive = true
+            return
+        }
+        android14BitPerfectActive = false
+
+        // Priority 2: Experimental Direct UAC2 FD transport (explicit opt-in only)
+        if (experimentalDirectUsbfsEnabled && active.isUsbPermissionGranted && NativeUac2Bridge.isNativeLoaded) {
+            dacMonitor.openDirectUsbSession(active.id, targetRate, targetBits)
+        } else {
+            dacMonitor.closeDirectUsbSession()
+        }
     }
 
     private fun refreshSignalPath() {

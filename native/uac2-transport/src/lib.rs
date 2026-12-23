@@ -306,10 +306,15 @@ impl Uac2Session {
                             if rc == 0 {
                                 in_flight[idx] = true;
                                 telemetry.urbs_submitted.fetch_add(1, Ordering::Relaxed);
-                            } else {
-                                // ENODEV (-19) or fatal I/O indicates hot-unplug
+                            } else if rc == -19 || rc == -6 {
+                                // ENODEV (-19) / ENXIO (-6) indicates true hot-unplug
                                 telemetry.usb_detached.store(true, Ordering::Release);
                                 running.store(false, Ordering::Release);
+                                break;
+                            } else {
+                                // Transient URB error: record xrun without pausing/killing session
+                                telemetry.xrun_count.fetch_add(1, Ordering::Relaxed);
+                                thread::sleep(Duration::from_micros(500));
                                 break;
                             }
                         }

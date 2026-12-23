@@ -121,10 +121,21 @@ class VibePlayAppGraph private constructor(context: Context) {
             queueManager.setQueue(listOf(trackId), 0)
         }
         withContext(Dispatchers.Main.immediate) {
+            ensureMediaServiceStarted()
             audioEngine.loadTrack(track, autoPlay = autoPlay)
         }
         prepareNextTrackForGapless()
         return true
+    }
+
+    fun ensureMediaServiceStarted() {
+        runCatching {
+            val intent = android.content.Intent(
+                appContext,
+                com.vibeplay.app.service.VibePlayMediaLibraryService::class.java,
+            )
+            androidx.core.content.ContextCompat.startForegroundService(appContext, intent)
+        }
     }
 
     suspend fun playNextInQueue(): Boolean {

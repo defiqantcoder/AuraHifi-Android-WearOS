@@ -69,12 +69,13 @@ class VibePlayMediaLibraryService : MediaLibraryService() {
             graph.restorePersistedQueue()
         }
 
-        setMediaNotificationProvider(
-            DefaultMediaNotificationProvider.Builder(this)
-                .setChannelId(NOTIFICATION_CHANNEL_ID)
-                .setChannelName(R.string.notification_channel_playback)
-                .build(),
-        )
+        val notificationProvider = DefaultMediaNotificationProvider.Builder(this)
+            .setChannelId(NOTIFICATION_CHANNEL_ID)
+            .setChannelName(R.string.notification_channel_playback)
+            .build().apply {
+                setSmallIcon(R.drawable.ic_aura_notif)
+            }
+        setMediaNotificationProvider(notificationProvider)
 
         val sessionActivityIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -120,13 +121,32 @@ class VibePlayMediaLibraryService : MediaLibraryService() {
 
         override fun getAvailableCommands(): Player.Commands {
             val base = super.getAvailableCommands()
-            if (graph.queueManager.state.value.trackIds.isEmpty()) return base
-            return base.buildUpon()
-                .add(Player.COMMAND_SEEK_TO_NEXT)
-                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-                .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                .build()
+            val builder = base.buildUpon()
+                .add(Player.COMMAND_PLAY_PAUSE)
+                .add(Player.COMMAND_STOP)
+                .add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM)
+                .add(Player.COMMAND_GET_METADATA)
+                .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
+            if (graph.queueManager.state.value.trackIds.isNotEmpty()) {
+                builder
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+            }
+            return builder.build()
+        }
+
+        override fun getMediaMetadata(): MediaMetadata {
+            val current = super.getMediaMetadata()
+            if (!current.title.isNullOrBlank()) return current
+            val qId = graph.queueManager.state.value.currentTrackId ?: return current
+            val cachedTrack = graph.audioEngine.player.currentMediaItem?.mediaMetadata
+            return if (cachedTrack != null && !cachedTrack.title.isNullOrBlank()) {
+                cachedTrack
+            } else {
+                MediaMetadata.Builder().setTitle(qId).build()
+            }
         }
 
         override fun seekToNext() {

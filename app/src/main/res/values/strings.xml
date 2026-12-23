@@ -107,7 +107,9 @@
     <string name="diag_xrun_drops_format">%1$d / %2$d</string>
     <string name="diag_stages_heading">ACTIVE PIPELINE</string>
     <string name="diag_exclusive_usb_title">Exclusive USB-C DAC Mode</string>
-    <string name="diag_exclusive_usb_desc">Bypass Android mixer via direct UAC2 FD handoff</string>
+    <string name="diag_exclusive_usb_desc">Use Android 14+ bit-perfect USB mixer when supported</string>
+    <string name="diag_experimental_usbfs_title">Direct usbfs Driver (Experimental)</string>
+    <string name="diag_experimental_usbfs_desc">Legacy raw USB FD takeover — turn off if your DAC skips</string>
     <string name="diag_outputs_heading">OUTPUT DEVICES</string>
     <string name="diag_no_devices">No audio output devices detected.</string>
     <string name="diag_grant_usb_permission">Tap to grant USB permission</string>

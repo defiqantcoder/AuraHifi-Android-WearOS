@@ -1,7 +1,15 @@
 package com.vibeplay.app
 
+import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import androidx.core.content.ContextCompat
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.vibeplay.app.service.VibePlayMediaLibraryService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -96,6 +104,22 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val appGraph = VibePlayAppGraph.getInstance(applicationContext)
+
+        // Start & connect the MediaLibraryService immediately so Pixel Buds touch controls,
+        // lock screen controls, and pull-down shade notification controls are always live.
+        appGraph.ensureMediaServiceStarted()
+        val sessionToken = SessionToken(this, ComponentName(this, VibePlayMediaLibraryService::class.java))
+        runCatching {
+            MediaController.Builder(this, sessionToken).buildAsync()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
+        }
+
         setContent {
             var themeVariant by rememberSaveable { mutableStateOf(AuraThemeVariant.TACTILE_CARBON) }
             AuraHiFiTheme(variant = themeVariant) {
@@ -146,6 +170,7 @@ private fun TactileInstrumentShell(
     }
 
     var exclusiveModeEnabled by rememberSaveable { mutableStateOf(true) }
+    var experimentalDirectUsbfs by rememberSaveable { mutableStateOf(false) }
     var replayGainMode by remember { mutableStateOf(ReplayGainMode.OFF) }
     var crossfadeSeconds by rememberSaveable { mutableIntStateOf(0) }
     var playbackSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
@@ -761,9 +786,14 @@ private fun TactileInstrumentShell(
             devices = devices,
             activeDevice = activeDevice,
             exclusiveModeEnabled = exclusiveModeEnabled,
+            experimentalDirectUsbfs = experimentalDirectUsbfs,
             onToggleExclusiveMode = { enabled ->
                 exclusiveModeEnabled = enabled
                 coroutineScope.launch { appGraph.audioEngine.setExclusiveMode(enabled) }
+            },
+            onToggleExperimentalDirectUsbfs = { enabled ->
+                experimentalDirectUsbfs = enabled
+                appGraph.audioEngine.setExperimentalDirectUsbfs(enabled)
             },
             onSelectDevice = { id ->
                 coroutineScope.launch { appGraph.audioEngine.setOutputDevice(id) }

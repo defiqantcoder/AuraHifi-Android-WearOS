@@ -48,7 +48,9 @@ fun SignalPathSheet(
     devices: List<DacDevice>,
     activeDevice: DacDevice?,
     exclusiveModeEnabled: Boolean,
+    experimentalDirectUsbfs: Boolean,
     onToggleExclusiveMode: (Boolean) -> Unit,
+    onToggleExperimentalDirectUsbfs: (Boolean) -> Unit,
     onSelectDevice: (String) -> Unit,
     onRequestUsbPermission: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -255,6 +257,43 @@ fun SignalPathSheet(
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = colors.onControlActive,
                             checkedTrackColor = colors.phosphorMint,
+                        ),
+                    )
+                }
+            }
+
+            // Experimental Direct usbfs FD Toggle (opt-in only; Android 14+ mixer is default)
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = colors.surfaceRecessed,
+                border = BorderStroke(1.dp, colors.divider),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.diag_experimental_usbfs_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colors.onSurface,
+                        )
+                        Text(
+                            text = stringResource(R.string.diag_experimental_usbfs_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = experimentalDirectUsbfs,
+                        onCheckedChange = onToggleExperimentalDirectUsbfs,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onControlActive,
+                            checkedTrackColor = colors.signalAmber,
                         ),
                     )
                 }
