@@ -46,6 +46,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -67,6 +69,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vibeplay.app.data.AddonRegistry
+import com.vibeplay.app.data.ApiKeyProvider
+import com.vibeplay.app.data.ApiKeyTester
+import com.vibeplay.app.data.GeminiParseResult
+import com.vibeplay.app.data.GeminiSmartPlaylistClient
 import com.vibeplay.app.data.LrcLine
 import com.vibeplay.app.data.LrcLyricsParser
 import com.vibeplay.app.data.WrappedShareCardRenderer
@@ -95,9 +101,11 @@ import com.vibeplay.core.audio.OutputType
 import com.vibeplay.core.audio.ReplayGainMode
 import com.vibeplay.core.database.entity.PlaylistEntity
 import com.vibeplay.core.model.RepeatMode
+import com.vibeplay.core.model.SmartPlaylistQuery
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
 class MainActivity : ComponentActivity() {
     override fun onStart() {
@@ -185,8 +193,23 @@ private fun TactileInstrumentShell(
     var crossfadeSeconds by rememberSaveable { mutableIntStateOf(0) }
     var playbackSpeed by rememberSaveable { mutableFloatStateOf(1.0f) }
 
-    var hasGeminiKey by remember { mutableStateOf(appGraph.secretStore.hasGeminiApiKey()) }
-    var geminiOptIn by remember { mutableStateOf(appGraph.secretStore.isGeminiOptInEnabled()) }
+    var configuredKeys by remember {
+        mutableStateOf(ApiKeyProvider.entries.associateWith { appGraph.secretStore.hasKey(it) })
+    }
+    var providerOptIns by remember {
+        mutableStateOf(ApiKeyProvider.entries.associateWith { appGraph.secretStore.isOptInEnabled(it) })
+    }
+    val hasGeminiKey = configuredKeys[ApiKeyProvider.GEMINI] == true
+    val geminiOptIn = providerOptIns[ApiKeyProvider.GEMINI] == true
+    val refreshApiKeyState = {
+        configuredKeys = ApiKeyProvider.entries.associateWith { appGraph.secretStore.hasKey(it) }
+        providerOptIns = ApiKeyProvider.entries.associateWith { appGraph.secretStore.isOptInEnabled(it) }
+    }
+    val snackbarHostState = remember { SnackbarHostState() }
+    var pendingLyricsImportTrackId by remember { mutableStateOf<String?>(null) }
+    var cachedLyricsRaw by remember { mutableStateOf<String?>(null) }
+    var lyricsReloadNonce by remember { mutableIntStateOf(0) }
+    val smartJson = remember { Json { ignoreUnknownKeys = true; isLenient = true; encodeDefaults = false } }
     var autoLaunchWear by remember {
         mutableStateOf(com.vibeplay.app.service.PhoneWearSyncService.isAutoLaunchEnabled(context))
     }
@@ -231,14 +254,32 @@ private fun TactileInstrumentShell(
     val queueTracks = queueState.trackIds.mapNotNull { tracksById[it] }
 
     var cachedLyricsLines by remember { mutableStateOf<List<LrcLine>>(emptyList()) }
-    LaunchedEffect(currentTrack?.id) {
+    LaunchedEffect(currentTrack?.id, lyricsReloadNonce) {
         val id = currentTrack?.id
-        cachedLyricsLines = if (id == null) {
-            emptyList()
+        if (id == null) {
+            cachedLyricsLines = emptyList()
+            cachedLyricsRaw = null
         } else {
-            withContext(Dispatchers.IO) {
-                val cached = libraryDao.getLyricsCache(id)
-                if (cached != null) LrcLyricsParser.parse(cached.linesJson) else emptyList()
+            val raw = withContext(Dispatchers.IO) {
+                libraryDao.getLyricsCache(id)?.linesJson
+            }
+            cachedLyricsRaw = raw
+            cachedLyricsLines = if (raw != null) LrcLyricsParser.parse(raw) else emptyList()
+        }
+    }
+
+    val lyricsPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val targetTrackId = pendingLyricsImportTrackId ?: currentTrack?.id
+        pendingLyricsImportTrackId = null
+        if (uri != null && targetTrackId != null) {
+            coroutineScope.launch {
+                val res = appGraph.enricher.importLocalLyrics(targetTrackId, uri)
+                if (targetTrackId == currentTrack?.id) {
+                    lyricsReloadNonce++
+                }
+                snackbarHostState.showSnackbar(res.message)
             }
         }
     }
@@ -312,6 +353,7 @@ private fun TactileInstrumentShell(
 
     Scaffold(
         containerColor = colors.surfaceCanvas,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             Column(
                 modifier = Modifier
@@ -613,6 +655,17 @@ private fun TactileInstrumentShell(
                                     }
                                 },
                                 onOpenTrackMenu = { activeActionTrack = it },
+                                onEnrichAlbum = {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(context.getString(R.string.status_enriching))
+                                        val res = appGraph.enricher.enrichAlbum(
+                                            album = album,
+                                            artistName = artistsById[album.artistId]?.name.orEmpty(),
+                                            tracks = tracks.filter { it.albumId == album.id },
+                                        )
+                                        snackbarHostState.showSnackbar(res.message)
+                                    }
+                                },
                                 modifier = contentModifier,
                             )
                         } else {
@@ -677,6 +730,19 @@ private fun TactileInstrumentShell(
                         }
                         LaunchedEffect(activeDetail.playlistId, tracks.size) {
                             playlistTracks = withContext(Dispatchers.IO) {
+                                val meta = appGraph.database.playlistDao().getPlaylistById(activeDetail.playlistId)
+                                if (meta != null && meta.isSmart && !meta.ruleJson.isNullOrBlank()) {
+                                    val decoded = runCatching {
+                                        smartJson.decodeFromString(SmartPlaylistQuery.serializer(), meta.ruleJson!!)
+                                    }.getOrNull()
+                                    if (decoded != null) {
+                                        val ids = appGraph.smartPlaylistEngine.execute(decoded)
+                                        if (ids.isNotEmpty()) {
+                                            val map = libraryDao.getTracksByIds(ids).associateBy { it.id }
+                                            return@withContext ids.mapNotNull { map[it] }
+                                        }
+                                    }
+                                }
                                 appGraph.database.playlistDao().getPlaylistTracksOnce(activeDetail.playlistId)
                             }
                         }
@@ -739,9 +805,25 @@ private fun TactileInstrumentShell(
 
             1 -> SmartPlaylistsScreen(
                 allTracks = tracks,
+                savedSmartPlaylists = playlists.filter { it.isSmart },
                 hasGeminiKey = hasGeminiKey,
                 geminiOptIn = geminiOptIn,
-                onParseNaturalLanguage = { appGraph.smartPlaylistEngine.parseNaturalLanguage(it) },
+                onParseNaturalLanguage = { prompt ->
+                    val storedKey = appGraph.secretStore.getGeminiApiKey()
+                    if (geminiOptIn && !storedKey.isNullOrBlank()) {
+                        when (val cloud = GeminiSmartPlaylistClient.parsePrompt(prompt, storedKey)) {
+                            is GeminiParseResult.Success ->
+                                cloud.query to "Parsed via ${cloud.modelUsed}"
+                            is GeminiParseResult.Failure -> {
+                                val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                                local to "Offline fallback (${cloud.reason})"
+                            }
+                        }
+                    } else {
+                        val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                        local to "Parsed with offline SQLite engine"
+                    }
+                },
                 onExecuteQuery = { q ->
                     appGraph.smartPlaylistEngine.execute(q)
                 },
@@ -753,17 +835,24 @@ private fun TactileInstrumentShell(
                         }
                     }
                 },
+                onOpenSavedPlaylist = { playlist ->
+                    selectedNav = 0
+                    detailStack = listOf(LibraryDetailDestination.Playlist(playlist.id, playlist.name))
+                },
                 onSaveSmartPlaylist = { name, query, nl ->
                     coroutineScope.launch(Dispatchers.IO) {
                         val nowMs = System.currentTimeMillis()
                         val playlistId = "smart_$nowMs"
                         val matched = appGraph.smartPlaylistEngine.execute(query)
+                        val serializedRule = runCatching {
+                            smartJson.encodeToString(SmartPlaylistQuery.serializer(), query)
+                        }.getOrDefault("")
                         appGraph.database.playlistDao().upsertPlaylist(
                             PlaylistEntity(
                                 id = playlistId,
                                 name = name,
                                 isSmart = true,
-                                ruleJson = query.toString(),
+                                ruleJson = serializedRule,
                                 naturalQuery = nl,
                                 updatedAtMs = nowMs,
                             ),
@@ -778,6 +867,7 @@ private fun TactileInstrumentShell(
                             }
                             runCatching { appGraph.database.playlistDao().insertPlaylistEntries(entries) }
                         }
+                        snackbarHostState.showSnackbar("Saved \"$name\" (${matched.size} tracks)")
                     }
                 },
                 onSaveGeminiConfig = { apiKey, optIn ->
@@ -785,14 +875,16 @@ private fun TactileInstrumentShell(
                         appGraph.secretStore.saveGeminiApiKey(apiKey)
                     }
                     appGraph.secretStore.setGeminiOptInEnabled(optIn)
-                    hasGeminiKey = appGraph.secretStore.hasGeminiApiKey()
-                    geminiOptIn = appGraph.secretStore.isGeminiOptInEnabled()
+                    refreshApiKeyState()
+                },
+                onTestGeminiKey = { draft ->
+                    val candidate = draft.trim().ifEmpty { appGraph.secretStore.getGeminiApiKey().orEmpty() }
+                    ApiKeyTester.test(ApiKeyProvider.GEMINI, candidate)
                 },
                 onClearGeminiKey = {
                     appGraph.secretStore.clearGeminiApiKey()
                     appGraph.secretStore.setGeminiOptInEnabled(false)
-                    hasGeminiKey = false
-                    geminiOptIn = false
+                    refreshApiKeyState()
                 },
                 modifier = contentModifier,
             )
@@ -833,7 +925,28 @@ private fun TactileInstrumentShell(
                 replayGainMode = replayGainMode,
                 crossfadeSeconds = crossfadeSeconds,
                 playbackSpeed = playbackSpeed,
-                hasGeminiKey = hasGeminiKey,
+                configuredKeys = configuredKeys,
+                providerOptIns = providerOptIns,
+                onSaveApiKey = { provider, secret, optIn ->
+                    if (secret.isNotBlank()) {
+                        appGraph.secretStore.saveKey(provider, secret)
+                    }
+                    appGraph.secretStore.setOptInEnabled(provider, optIn)
+                    refreshApiKeyState()
+                },
+                onClearApiKey = { provider ->
+                    appGraph.secretStore.clearKey(provider)
+                    appGraph.secretStore.setOptInEnabled(provider, false)
+                    refreshApiKeyState()
+                },
+                onClearAllApiKeys = {
+                    appGraph.secretStore.clearAllKeys()
+                    refreshApiKeyState()
+                },
+                onTestApiKey = { provider, draft ->
+                    val candidate = draft.trim().ifEmpty { appGraph.secretStore.getKey(provider).orEmpty() }
+                    ApiKeyTester.test(provider, candidate)
+                },
                 onSelectTheme = onSelectTheme,
                 onToggleExclusiveMode = { enabled ->
                     exclusiveModeEnabled = enabled
@@ -850,12 +963,6 @@ private fun TactileInstrumentShell(
                 onPlaybackSpeedChange = { spd ->
                     playbackSpeed = spd
                     appGraph.audioEngine.setPlaybackSpeed(spd)
-                },
-                onClearGeminiKey = {
-                    appGraph.secretStore.clearGeminiApiKey()
-                    appGraph.secretStore.setGeminiOptInEnabled(false)
-                    hasGeminiKey = false
-                    geminiOptIn = false
                 },
                 autoLaunchWear = autoLaunchWear,
                 onToggleAutoLaunchWear = { enabled ->
@@ -904,6 +1011,25 @@ private fun TactileInstrumentShell(
             currentQueueIndex = queueState.currentIndex,
             sleepTimerPreset = sleepTimerState.preset,
             lyricsLines = cachedLyricsLines,
+            plainLyricsText = if (cachedLyricsLines.isEmpty()) cachedLyricsRaw else null,
+            onImportLocalLyrics = {
+                val trackId = currentTrack?.id ?: return@NowPlayingScreen
+                pendingLyricsImportTrackId = trackId
+                lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+            },
+            onFetchLyricsOnline = {
+                val target = currentTrack ?: return@NowPlayingScreen
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_fetching_lyrics))
+                    val res = appGraph.enricher.fetchOnlineLyrics(
+                        track = target,
+                        artistName = artistsById[target.artistId]?.name.orEmpty(),
+                        albumTitle = albumsById[target.albumId]?.title.orEmpty(),
+                    )
+                    lyricsReloadNonce++
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
             onClose = { showNowPlaying = false },
             onTogglePlayPause = {
                 if (isPlaying) appGraph.audioEngine.pause() else appGraph.audioEngine.play()
@@ -1034,6 +1160,35 @@ private fun TactileInstrumentShell(
             },
             onShowInfo = {
                 infoDialogTrack = actionTrack
+            },
+            onEnrichMetadata = {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_enriching))
+                    val res = appGraph.enricher.enrichTrackMetadata(
+                        track = actionTrack,
+                        artistName = artistsById[actionTrack.artistId]?.name.orEmpty(),
+                        album = albumsById[actionTrack.albumId],
+                    )
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
+            onFetchLyricsOnline = {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_fetching_lyrics))
+                    val res = appGraph.enricher.fetchOnlineLyrics(
+                        track = actionTrack,
+                        artistName = artistsById[actionTrack.artistId]?.name.orEmpty(),
+                        albumTitle = albumsById[actionTrack.albumId]?.title.orEmpty(),
+                    )
+                    if (actionTrack.id == currentTrack?.id) {
+                        lyricsReloadNonce++
+                    }
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
+            onImportLocalLyrics = {
+                pendingLyricsImportTrackId = actionTrack.id
+                lyricsPickerLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
             },
             onDismiss = { activeActionTrack = null },
         )

@@ -34,4 +34,17 @@ class SmartPlaylistParserTest {
         assertEquals(95f, chill.maxBpm)
         assertEquals("major", chill.musicalScale)
     }
+
+    @Test
+    fun parsesGenreArtistKeyAndMostPlayed() {
+        val query = engine.parseNaturalLanguage("jazz by Miles Davis A minor most played hi-res")
+        assertEquals("jazz", query.genre)
+        assertEquals("miles davis", query.artist)
+        assertEquals("A", query.musicalKey)
+        assertEquals("minor", query.musicalScale)
+        assertEquals(3, query.minPlayCount)
+        assertTrue(query.losslessOnly)
+        assertEquals("play_count", query.sortBy)
+        assertFalse(query.ascending)
+    }
 }

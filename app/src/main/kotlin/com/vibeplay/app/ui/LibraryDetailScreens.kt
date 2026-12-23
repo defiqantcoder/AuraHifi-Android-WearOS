@@ -40,7 +40,10 @@ import androidx.compose.material.icons.outlined.CheckBoxOutlineBlank
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lyrics
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -111,9 +114,22 @@ fun ArtworkThumbnail(
         if (artUri.isNullOrBlank() || bitmap != null) return@LaunchedEffect
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
-                val uri = Uri.parse(artUri)
-                val decoded: Bitmap? = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(stream)
+                val decoded: Bitmap? = if (artUri.startsWith("http://") || artUri.startsWith("https://")) {
+                    val conn = java.net.URL(artUri).openConnection() as java.net.HttpURLConnection
+                    conn.connectTimeout = 6_000
+                    conn.readTimeout = 6_000
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                        } else null
+                    } finally {
+                        conn.disconnect()
+                    }
+                } else {
+                    val uri = Uri.parse(artUri)
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream)
+                    }
                 }
                 decoded?.asImageBitmap()
             }.getOrNull()
@@ -174,6 +190,7 @@ fun AlbumDetailScreen(
     onSaveSelectedAsPlaylist: (String, List<TrackEntity>) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
+    onEnrichAlbum: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -307,6 +324,20 @@ fun AlbumDetailScreen(
                 )
             }
 
+            if (onEnrichAlbum != null && orderedTracks.isNotEmpty()) {
+                item {
+                    OutlinedButton(
+                        onClick = onEnrichAlbum,
+                        shape = RoundedCornerShape(4.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.action_enrich_album))
+                    }
+                }
+            }
+
             // Disc-grouped Track Selection Rows
             discs.forEach { (discNum, discTracks) ->
                 if (hasMultipleDiscs) {
@@ -401,6 +432,7 @@ fun ArtistDetailScreen(
     onQueueTracks: (List<TrackEntity>) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
+    onEnrichAlbum: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -568,6 +600,7 @@ fun TrackCollectionDetailScreen(
     onSaveSelectedAsPlaylist: (String, List<TrackEntity>) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
+    onEnrichAlbum: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -706,6 +739,9 @@ fun TrackActionSheet(
     onGoToAlbum: () -> Unit,
     onGoToArtist: () -> Unit,
     onShowInfo: () -> Unit,
+    onEnrichMetadata: () -> Unit,
+    onFetchLyricsOnline: () -> Unit,
+    onImportLocalLyrics: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAuraColors.current
@@ -771,6 +807,16 @@ fun TrackActionSheet(
             }
             SheetActionItem(Icons.Outlined.Info, stringResource(R.string.action_track_info)) {
                 onDismiss(); onShowInfo()
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SheetActionItem(Icons.Outlined.AutoFixHigh, stringResource(R.string.action_enrich_metadata)) {
+                onDismiss(); onEnrichMetadata()
+            }
+            SheetActionItem(Icons.Outlined.CloudDownload, stringResource(R.string.action_fetch_lyrics_online)) {
+                onDismiss(); onFetchLyricsOnline()
+            }
+            SheetActionItem(Icons.Outlined.Lyrics, stringResource(R.string.action_import_lrc)) {
+                onDismiss(); onImportLocalLyrics()
             }
         }
     }

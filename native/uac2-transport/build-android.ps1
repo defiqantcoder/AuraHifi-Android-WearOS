@@ -21,6 +21,8 @@ if ($cargoNdk) {
     $env:CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER = Join-Path $toolchainBin "x86_64-linux-android$ApiLevel-clang.cmd"
     $env:AR_aarch64_linux_android = Join-Path $toolchainBin "llvm-ar.exe"
     $env:AR_x86_64_linux_android = Join-Path $toolchainBin "llvm-ar.exe"
+    $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+    $env:CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
 
     Push-Location $crateDir
     cargo build --release --target aarch64-linux-android

@@ -55,6 +55,8 @@ jobs:
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android${ANDROID_API_LEVEL}-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android
           cargo build --release --target x86_64-linux-android
           mkdir -p jniLibs/arm64-v8a jniLibs/x86_64
@@ -69,6 +71,7 @@ jobs:
           TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android
           mkdir -p jniLibs/arm64-v8a
           cp target/aarch64-linux-android/release/libvibeplay_spatial_addon.so jniLibs/arm64-v8a/

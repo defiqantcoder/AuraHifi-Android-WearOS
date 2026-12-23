@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +25,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -38,16 +42,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.vibeplay.app.R
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
@@ -65,6 +75,7 @@ enum class LibraryTab {
     TRACKS,
     ALBUMS,
     ARTISTS,
+    ALBUM_ARTISTS,
     GENRES,
     FOLDERS,
     FAVORITES,
@@ -111,36 +122,123 @@ fun LibraryHubScreen(
     var sortOption by rememberSaveable { mutableStateOf(TrackSortOption.TITLE) }
     var sortAscending by rememberSaveable { mutableStateOf(true) }
 
-    val artistNames = artists.associateBy({ it.id }, { it.name })
-    val albumNames = albums.associateBy({ it.id }, { it.title })
+    val artistNames = remember(artists) { artists.associateBy({ it.id }, { it.name }) }
+    val artistsById = remember(artists) { artists.associateBy { it.id } }
+    val albumNames = remember(albums) { albums.associateBy({ it.id }, { it.title }) }
 
-    val filteredTracks = tracks.filter { t ->
-        if (searchQuery.isBlank()) true
-        else {
-            val q = searchQuery.trim().lowercase()
-            t.title.lowercase().contains(q) ||
-                artistNames[t.artistId].orEmpty().lowercase().contains(q) ||
-                albumNames[t.albumId].orEmpty().lowercase().contains(q) ||
-                t.genre.lowercase().contains(q)
+    val filteredTracks = remember(tracks, searchQuery, sortOption, sortAscending, artistNames, albumNames) {
+        tracks.filter { t ->
+            if (searchQuery.isBlank()) true
+            else {
+                val q = searchQuery.trim().lowercase()
+                t.title.lowercase().contains(q) ||
+                    artistNames[t.artistId].orEmpty().lowercase().contains(q) ||
+                    albumNames[t.albumId].orEmpty().lowercase().contains(q) ||
+                    t.genre.lowercase().contains(q)
+            }
+        }.let { list ->
+            val comparator = when (sortOption) {
+                TrackSortOption.TITLE -> compareBy<TrackEntity> { it.title.lowercase() }
+                TrackSortOption.ARTIST -> compareBy { artistNames[it.artistId].orEmpty().lowercase() }
+                TrackSortOption.ADDED_AT -> compareBy { it.addedAtMs }
+                TrackSortOption.SAMPLE_RATE -> compareBy { it.sampleRateHz ?: 0 }
+                TrackSortOption.PLAY_COUNT -> compareBy { it.playCount }
+            }
+            if (sortAscending) list.sortedWith(comparator) else list.sortedWith(comparator.reversed())
         }
-    }.let { list ->
-        val comparator = when (sortOption) {
-            TrackSortOption.TITLE -> compareBy<TrackEntity> { it.title.lowercase() }
-            TrackSortOption.ARTIST -> compareBy { artistNames[it.artistId].orEmpty().lowercase() }
-            TrackSortOption.ADDED_AT -> compareBy { it.addedAtMs }
-            TrackSortOption.SAMPLE_RATE -> compareBy { it.sampleRateHz ?: 0 }
-            TrackSortOption.PLAY_COUNT -> compareBy { it.playCount }
-        }
-        if (sortAscending) list.sortedWith(comparator) else list.sortedWith(comparator.reversed())
     }
 
-    val favoriteTracks = filteredTracks.filter { it.isFavorite }
-    val genresMap = filteredTracks
-        .groupBy { it.genre.ifBlank { "Uncategorized" } }
-        .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+    val favoriteTracks = remember(filteredTracks) { filteredTracks.filter { it.isFavorite } }
+    val filteredAlbums = remember(albums, searchQuery, artistNames) {
+        albums.filter {
+            searchQuery.isBlank() ||
+                it.title.contains(searchQuery, ignoreCase = true) ||
+                artistNames[it.artistId].orEmpty().contains(searchQuery, ignoreCase = true)
+        }.sortedBy { it.title.lowercase() }
+    }
+    val filteredArtists = remember(artists, searchQuery) {
+        artists.filter {
+            searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true)
+        }.sortedBy { it.name.lowercase() }
+    }
+    val albumArtists = remember(albums, artistsById, tracks, searchQuery) {
+        val trackCountsByAlbumArtist = tracks.groupBy { t ->
+            albums.firstOrNull { it.id == t.albumId }?.artistId ?: t.artistId
+        }.mapValues { it.value.size }
+        albums
+            .groupBy { it.artistId }
+            .mapNotNull { (artistId, artistAlbums) ->
+                val artist = artistsById[artistId] ?: return@mapNotNull null
+                if (searchQuery.isNotBlank() && !artist.name.contains(searchQuery, ignoreCase = true)) {
+                    return@mapNotNull null
+                }
+                Triple(
+                    artist,
+                    artistAlbums.size,
+                    trackCountsByAlbumArtist[artistId] ?: artistAlbums.sumOf { it.trackCount },
+                )
+            }
+            .sortedBy { it.first.name.lowercase() }
+    }
+    val genresList = remember(filteredTracks) {
+        filteredTracks
+            .groupBy { it.genre.ifBlank { "Uncategorized" } }
+            .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+            .entries
+            .toList()
+    }
+
+    val activeListTracks = if (selectedTab == LibraryTab.FAVORITES) favoriteTracks else filteredTracks
+
+    // Determine fast-scroll labels and jump targets for the active tab
+    val fastScrollKeys: List<Pair<Char, Int>> = remember(
+        selectedTab,
+        sortOption,
+        activeListTracks,
+        filteredAlbums,
+        filteredArtists,
+        albumArtists,
+        genresList,
+        artistNames,
+    ) {
+        fun indexLabels(labels: List<String>): List<Pair<Char, Int>> {
+            val map = linkedMapOf<Char, Int>()
+            labels.forEachIndexed { idx, label ->
+                val ch = label.trim().firstOrNull()?.uppercaseChar()?.let {
+                    if (it.isLetter()) it else '#'
+                } ?: return@forEachIndexed
+                if (ch !in map) map[ch] = idx
+            }
+            return map.entries.map { it.key to it.value }
+        }
+        when (selectedTab) {
+            LibraryTab.TRACKS, LibraryTab.FAVORITES -> when (sortOption) {
+                TrackSortOption.TITLE -> indexLabels(activeListTracks.map { it.title })
+                TrackSortOption.ARTIST -> indexLabels(activeListTracks.map { artistNames[it.artistId].orEmpty() })
+                else -> emptyList()
+            }
+            LibraryTab.ALBUMS -> indexLabels(filteredAlbums.map { it.title })
+            LibraryTab.ARTISTS -> indexLabels(filteredArtists.map { it.name })
+            LibraryTab.ALBUM_ARTISTS -> indexLabels(albumArtists.map { it.first.name })
+            LibraryTab.GENRES -> indexLabels(genresList.map { it.key })
+            else -> emptyList()
+        }
+    }
+
+    val currentItemCount = when (selectedTab) {
+        LibraryTab.TRACKS, LibraryTab.FAVORITES -> activeListTracks.size
+        LibraryTab.ALBUMS -> filteredAlbums.size
+        LibraryTab.ARTISTS -> filteredArtists.size
+        LibraryTab.ALBUM_ARTISTS -> albumArtists.size
+        LibraryTab.GENRES -> genresList.size
+        LibraryTab.FOLDERS -> folders.size + 1
+        LibraryTab.PLAYLISTS -> playlists.size
+    }
+
+    val showFastScroller = currentItemCount >= 8 && selectedTab != LibraryTab.FOLDERS && selectedTab != LibraryTab.PLAYLISTS
 
     Column(modifier = modifier.fillMaxSize()) {
-        // 7-Tab Filter Strip
+        // 8-Tab Filter Strip (includes Album Artists)
         LazyRow(
             modifier = Modifier
                 .fillMaxWidth()
@@ -157,7 +255,10 @@ fun LibraryHubScreen(
                         1.dp,
                         if (active) colors.controlActive else colors.divider,
                     ),
-                    modifier = Modifier.clickable { selectedTab = tab },
+                    modifier = Modifier.clickable {
+                        selectedTab = tab
+                        scope.launch { listState.scrollToItem(0) }
+                    },
                 ) {
                     Text(
                         text = tabLabel(tab),
@@ -239,13 +340,12 @@ fun LibraryHubScreen(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            val activeListTracks = if (selectedTab == LibraryTab.FAVORITES) favoriteTracks else filteredTracks
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
-                    end = if (selectedTab == LibraryTab.TRACKS) 28.dp else 16.dp,
+                    end = if (showFastScroller) 38.dp else 16.dp,
                     top = 12.dp,
                     bottom = 24.dp,
                 ),
@@ -279,9 +379,6 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.ALBUMS -> {
-                        val filteredAlbums = albums.filter {
-                            searchQuery.isBlank() || it.title.contains(searchQuery, ignoreCase = true)
-                        }
                         items(filteredAlbums, key = { it.id }) { album ->
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
@@ -329,9 +426,6 @@ fun LibraryHubScreen(
                     }
 
                     LibraryTab.ARTISTS -> {
-                        val filteredArtists = artists.filter {
-                            searchQuery.isBlank() || it.name.contains(searchQuery, ignoreCase = true)
-                        }
                         items(filteredArtists, key = { it.id }) { artist ->
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
@@ -364,8 +458,57 @@ fun LibraryHubScreen(
                         }
                     }
 
+                    LibraryTab.ALBUM_ARTISTS -> {
+                        if (albumArtists.isEmpty()) {
+                            item {
+                                Text(
+                                    text = stringResource(R.string.library_empty_tab),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            items(albumArtists, key = { it.first.id }) { (artist, albumCount, trackCount) ->
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = colors.surfaceElevated,
+                                    border = BorderStroke(1.dp, colors.divider),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { onOpenArtist(artist) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = artist.name,
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = colors.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            text = stringResource(
+                                                R.string.detail_artist_counts_format,
+                                                albumCount,
+                                                trackCount,
+                                            ),
+                                            style = mono.monoSm,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     LibraryTab.GENRES -> {
-                        items(genresMap.entries.toList(), key = { it.key }) { (genre, genreTracks) ->
+                        items(genresList, key = { it.key }) { (genre, genreTracks) ->
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
                                 color = colors.surfaceElevated,
@@ -495,38 +638,163 @@ fun LibraryHubScreen(
                 }
             }
 
-            // Fast-scroll alphabet index rail on Tracks tab
-            if (selectedTab == LibraryTab.TRACKS && sortOption == TrackSortOption.TITLE && activeListTracks.size >= 12) {
-                val letters = activeListTracks
-                    .mapNotNull { it.title.firstOrNull()?.uppercaseChar()?.takeIf { c -> c.isLetter() } }
-                    .distinct()
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .fillMaxHeight()
-                        .padding(end = 4.dp, top = 8.dp, bottom = 8.dp),
-                    verticalArrangement = Arrangement.SpaceEvenly,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    letters.forEach { letter ->
-                        Text(
-                            text = letter.toString(),
-                            style = mono.monoSm,
-                            color = colors.onSurfaceVariant,
-                            modifier = Modifier
-                                .clickable {
-                                    val target = activeListTracks.indexOfFirst {
-                                        it.title.firstOrNull()?.uppercaseChar() == letter
-                                    }
-                                    if (target >= 0) {
-                                        scope.launch { listState.animateScrollToItem(target) }
-                                    }
-                                }
-                                .padding(horizontal = 4.dp),
-                        )
-                    }
+            // Draggable Fast-Scroll Scrubber Rail + Floating Bubble
+            if (showFastScroller) {
+                FastScrollRail(
+                    indexKeys = fastScrollKeys,
+                    itemCount = currentItemCount,
+                    onJumpToIndex = { idx ->
+                        scope.launch {
+                            listState.scrollToItem(idx.coerceIn(0, (currentItemCount - 1).coerceAtLeast(0)))
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.CenterEnd),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FastScrollRail(
+    indexKeys: List<Pair<Char, Int>>,
+    itemCount: Int,
+    onJumpToIndex: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalAuraColors.current
+    val mono = LocalAuraMono.current
+
+    var activeBubble by remember { mutableStateOf<String?>(null) }
+    var railHeightPx by remember { mutableIntStateOf(1) }
+
+    fun handleFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        if (indexKeys.size >= 2) {
+            val pos = (clamped * (indexKeys.size - 1)).toInt().coerceIn(0, indexKeys.lastIndex)
+            val (letter, idx) = indexKeys[pos]
+            activeBubble = letter.toString()
+            onJumpToIndex(idx)
+        } else {
+            val idx = (clamped * (itemCount - 1).coerceAtLeast(0)).toInt()
+            val pct = (clamped * 100).toInt()
+            activeBubble = "$pct%"
+            onJumpToIndex(idx)
+        }
+    }
+
+    Row(
+        modifier = modifier
+            .fillMaxHeight()
+            .padding(end = 2.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Floating Signal Amber indicator bubble while scrubbing
+        val bubbleText = activeBubble
+        if (bubbleText != null) {
+            Surface(
+                shape = CircleShape,
+                color = colors.signalAmber,
+                shadowElevation = 6.dp,
+                modifier = Modifier.size(52.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = bubbleText,
+                        style = mono.monoMd.copy(fontSize = 18.sp, fontWeight = FontWeight.Bold),
+                        color = colors.onControlActive,
+                    )
                 }
             }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxHeight()
+                .width(28.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.surfaceRecessed.copy(alpha = 0.85f))
+                .border(1.dp, colors.divider, RoundedCornerShape(14.dp))
+                .padding(vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.KeyboardArrowUp,
+                contentDescription = stringResource(R.string.cd_jump_top),
+                tint = colors.signalAmber,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clickable { onJumpToIndex(0) },
+            )
+
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .onSizeChanged { railHeightPx = it.height.coerceAtLeast(1) }
+                    .pointerInput(indexKeys, itemCount) {
+                        detectTapGestures { offset ->
+                            handleFraction(offset.y / railHeightPx.toFloat())
+                            activeBubble = null
+                        }
+                    }
+                    .pointerInput(indexKeys, itemCount) {
+                        detectVerticalDragGestures(
+                            onDragStart = { offset ->
+                                handleFraction(offset.y / railHeightPx.toFloat())
+                            },
+                            onVerticalDrag = { change, _ ->
+                                change.consume()
+                                handleFraction(change.position.y / railHeightPx.toFloat())
+                            },
+                            onDragEnd = { activeBubble = null },
+                            onDragCancel = { activeBubble = null },
+                        )
+                    },
+                verticalArrangement = Arrangement.SpaceEvenly,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                if (indexKeys.size >= 2) {
+                    val maxDisplayed = 16
+                    val displayed = if (indexKeys.size <= maxDisplayed) {
+                        indexKeys
+                    } else {
+                        List(maxDisplayed) { i ->
+                            indexKeys[(i * (indexKeys.size - 1)) / (maxDisplayed - 1)]
+                        }
+                    }
+                    displayed.forEach { (letter, _) ->
+                        val isActive = activeBubble == letter.toString()
+                        Text(
+                            text = letter.toString(),
+                            style = mono.monoSm.copy(
+                                fontSize = 9.sp,
+                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                            ),
+                            color = if (isActive) colors.signalAmber else colors.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .width(4.dp)
+                            .fillMaxHeight(0.6f)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(colors.signalAmber.copy(alpha = 0.6f)),
+                    )
+                }
+            }
+
+            Icon(
+                imageVector = Icons.Outlined.KeyboardArrowDown,
+                contentDescription = stringResource(R.string.cd_jump_bottom),
+                tint = colors.signalAmber,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clickable { onJumpToIndex((itemCount - 1).coerceAtLeast(0)) },
+            )
         }
     }
 }
@@ -538,7 +806,6 @@ private fun FirstRunSetupView(
     onAddMusicFolder: () -> Unit,
 ) {
     val colors = LocalAuraColors.current
-    val mono = LocalAuraMono.current
 
     Column(
         modifier = Modifier
@@ -589,7 +856,6 @@ private fun FirstRunSetupView(
             }
         }
 
-        // System Readiness Checklist
         Surface(
             shape = RoundedCornerShape(4.dp),
             color = colors.surfaceElevated,
@@ -733,6 +999,7 @@ private fun tabLabel(tab: LibraryTab): String = when (tab) {
     LibraryTab.TRACKS -> stringResource(R.string.filter_tracks)
     LibraryTab.ALBUMS -> stringResource(R.string.filter_albums)
     LibraryTab.ARTISTS -> stringResource(R.string.filter_artists)
+    LibraryTab.ALBUM_ARTISTS -> stringResource(R.string.filter_album_artists)
     LibraryTab.GENRES -> stringResource(R.string.filter_genres)
     LibraryTab.FOLDERS -> stringResource(R.string.filter_folders)
     LibraryTab.FAVORITES -> stringResource(R.string.filter_favorites)

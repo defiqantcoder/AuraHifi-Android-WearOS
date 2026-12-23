@@ -1,18 +1,26 @@
 package com.vibeplay.app.ui
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -21,15 +29,25 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vibeplay.app.R
+import com.vibeplay.app.data.ApiKeyProvider
+import com.vibeplay.app.data.ApiKeyTestResult
 import com.vibeplay.app.ui.theme.AuraThemeVariant
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
 import com.vibeplay.core.audio.ReplayGainMode
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsScreen(
@@ -38,13 +56,17 @@ fun SettingsScreen(
     replayGainMode: ReplayGainMode,
     crossfadeSeconds: Int,
     playbackSpeed: Float,
-    hasGeminiKey: Boolean,
+    configuredKeys: Map<ApiKeyProvider, Boolean>,
+    providerOptIns: Map<ApiKeyProvider, Boolean>,
+    onSaveApiKey: (ApiKeyProvider, secret: String, optIn: Boolean) -> Unit,
+    onClearApiKey: (ApiKeyProvider) -> Unit,
+    onClearAllApiKeys: () -> Unit,
+    onTestApiKey: suspend (ApiKeyProvider, draftSecret: String) -> ApiKeyTestResult,
     onSelectTheme: (AuraThemeVariant) -> Unit,
     onToggleExclusiveMode: (Boolean) -> Unit,
     onSelectReplayGain: (ReplayGainMode) -> Unit,
     onCrossfadeChange: (Int) -> Unit,
     onPlaybackSpeedChange: (Float) -> Unit,
-    onClearGeminiKey: () -> Unit,
     autoLaunchWear: Boolean,
     onToggleAutoLaunchWear: (Boolean) -> Unit,
     onLaunchWearNow: () -> Unit,
@@ -55,6 +77,13 @@ fun SettingsScreen(
 ) {
     val colors = LocalAuraColors.current
     val mono = LocalAuraMono.current
+    val scope = rememberCoroutineScope()
+
+    var editingProvider by remember { mutableStateOf<ApiKeyProvider?>(null) }
+    var rowTestResults by remember { mutableStateOf<Map<ApiKeyProvider, ApiKeyTestResult>>(emptyMap()) }
+    var testingProvider by remember { mutableStateOf<ApiKeyProvider?>(null) }
+
+    val configuredCount = configuredKeys.values.count { it }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -91,6 +120,139 @@ fun SettingsScreen(
                                 color = if (selected) colors.onControlActive else colors.onSurface,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
+                        }
+                    }
+                }
+            }
+        }
+
+        // API Keys & Metadata Providers (Encrypted in Android Keystore)
+        item {
+            SettingsCard(title = stringResource(R.string.settings_api_keys_heading)) {
+                Text(
+                    text = stringResource(R.string.settings_api_keys_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+
+                ApiKeyProvider.entries.forEachIndexed { idx, provider ->
+                    if (idx > 0) {
+                        HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                    }
+                    val hasKey = configuredKeys[provider] == true
+                    val optIn = providerOptIns[provider] == true
+                    val lastResult = rowTestResults[provider]
+                    val isTesting = testingProvider == provider
+
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                hasKey && optIn -> colors.phosphorMint
+                                                hasKey -> colors.signalAmber
+                                                else -> colors.onSurfaceVariant
+                                            },
+                                        ),
+                                )
+                                Column {
+                                    Text(
+                                        text = stringResource(providerTitleRes(provider)),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = colors.onSurface,
+                                    )
+                                    Text(
+                                        text = stringResource(providerSubtitleRes(provider)),
+                                        style = mono.monoSm,
+                                        color = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (hasKey) {
+                                    TextButton(
+                                        enabled = !isTesting,
+                                        onClick = {
+                                            scope.launch {
+                                                testingProvider = provider
+                                                val res = onTestApiKey(provider, "")
+                                                rowTestResults = rowTestResults + (provider to res)
+                                                testingProvider = null
+                                            }
+                                        },
+                                    ) {
+                                        if (isTesting) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                        } else {
+                                            Text(
+                                                stringResource(R.string.action_test_key),
+                                                color = colors.phosphorMint,
+                                            )
+                                        }
+                                    }
+                                }
+                                TextButton(onClick = { editingProvider = provider }) {
+                                    Text(
+                                        stringResource(
+                                            if (hasKey) R.string.action_edit_key else R.string.action_add_key,
+                                        ),
+                                        color = colors.signalAmber,
+                                    )
+                                }
+                            }
+                        }
+
+                        lastResult?.let { res ->
+                            Text(
+                                text = res.message,
+                                style = mono.monoSm,
+                                color = if (res.success) colors.phosphorMint else colors.error,
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (configuredCount > 0) {
+                            stringResource(R.string.settings_keystore_count_format, configuredCount)
+                        } else {
+                            stringResource(R.string.settings_keystore_empty)
+                        },
+                        style = mono.monoSm,
+                        color = if (configuredCount > 0) colors.phosphorMint else colors.onSurfaceVariant,
+                    )
+                    if (configuredCount > 0) {
+                        TextButton(
+                            onClick = {
+                                rowTestResults = emptyMap()
+                                onClearAllApiKeys()
+                            },
+                        ) {
+                            Text(stringResource(R.string.action_clear_all_keys), color = colors.error)
                         }
                     }
                 }
@@ -217,32 +379,6 @@ fun SettingsScreen(
             }
         }
 
-        // Security / Keystore Status
-        item {
-            SettingsCard(title = stringResource(R.string.settings_security_heading)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (hasGeminiKey) {
-                            stringResource(R.string.settings_keystore_present)
-                        } else {
-                            stringResource(R.string.settings_keystore_empty)
-                        },
-                        style = mono.monoSm,
-                        color = if (hasGeminiKey) colors.phosphorMint else colors.onSurfaceVariant,
-                    )
-                    if (hasGeminiKey) {
-                        TextButton(onClick = onClearGeminiKey) {
-                            Text(stringResource(R.string.action_clear_key), color = colors.error)
-                        }
-                    }
-                }
-            }
-        }
-
         // On-Command Aura Wrapped & Debug History Controls
         item {
             SettingsCard(title = stringResource(R.string.wrapped_title)) {
@@ -276,6 +412,155 @@ fun SettingsScreen(
             }
         }
     }
+
+    editingProvider?.let { provider ->
+        val hasKey = configuredKeys[provider] == true
+        var secretDraft by remember(provider) { mutableStateOf("") }
+        var optInDraft by remember(provider) { mutableStateOf(providerOptIns[provider] ?: true) }
+        var dialogTestResult by remember(provider) { mutableStateOf<ApiKeyTestResult?>(null) }
+        var testing by remember(provider) { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { editingProvider = null },
+            containerColor = colors.surfaceElevated,
+            title = { Text(stringResource(providerTitleRes(provider))) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = stringResource(providerDialogHintRes(provider)),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    OutlinedTextField(
+                        value = secretDraft,
+                        onValueChange = {
+                            secretDraft = it
+                            dialogTestResult = null
+                        },
+                        label = {
+                            Text(
+                                if (hasKey) {
+                                    stringResource(R.string.gemini_key_stored_hint)
+                                } else {
+                                    stringResource(providerFieldLabelRes(provider))
+                                },
+                            )
+                        },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.api_opt_in_label),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.onSurface,
+                        )
+                        Switch(
+                            checked = optInDraft,
+                            onCheckedChange = { optInDraft = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = colors.onControlActive,
+                                checkedTrackColor = colors.phosphorMint,
+                            ),
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            enabled = !testing && (secretDraft.isNotBlank() || hasKey),
+                            onClick = {
+                                scope.launch {
+                                    testing = true
+                                    val res = onTestApiKey(provider, secretDraft)
+                                    dialogTestResult = res
+                                    rowTestResults = rowTestResults + (provider to res)
+                                    testing = false
+                                }
+                            },
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            if (testing) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(stringResource(R.string.action_test_key))
+                            }
+                        }
+                        dialogTestResult?.let { res ->
+                            Text(
+                                text = res.message,
+                                style = mono.monoSm,
+                                color = if (res.success) colors.phosphorMint else colors.error,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onSaveApiKey(provider, secretDraft, optInDraft)
+                        editingProvider = null
+                    },
+                ) {
+                    Text(stringResource(R.string.action_save), color = colors.signalAmber)
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (hasKey) {
+                        TextButton(
+                            onClick = {
+                                rowTestResults = rowTestResults - provider
+                                onClearApiKey(provider)
+                                editingProvider = null
+                            },
+                        ) {
+                            Text(stringResource(R.string.action_clear_key), color = colors.error)
+                        }
+                    }
+                    TextButton(onClick = { editingProvider = null }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                }
+            },
+        )
+    }
+}
+
+private fun providerTitleRes(provider: ApiKeyProvider): Int = when (provider) {
+    ApiKeyProvider.GEMINI -> R.string.provider_gemini_title
+    ApiKeyProvider.DISCOGS -> R.string.provider_discogs_title
+    ApiKeyProvider.MUSICBRAINZ -> R.string.provider_musicbrainz_title
+    ApiKeyProvider.ACOUSTID -> R.string.provider_acoustid_title
+}
+
+private fun providerSubtitleRes(provider: ApiKeyProvider): Int = when (provider) {
+    ApiKeyProvider.GEMINI -> R.string.provider_gemini_desc
+    ApiKeyProvider.DISCOGS -> R.string.provider_discogs_desc
+    ApiKeyProvider.MUSICBRAINZ -> R.string.provider_musicbrainz_desc
+    ApiKeyProvider.ACOUSTID -> R.string.provider_acoustid_desc
+}
+
+private fun providerFieldLabelRes(provider: ApiKeyProvider): Int = when (provider) {
+    ApiKeyProvider.GEMINI -> R.string.gemini_key_label
+    ApiKeyProvider.DISCOGS -> R.string.provider_discogs_field
+    ApiKeyProvider.MUSICBRAINZ -> R.string.provider_musicbrainz_field
+    ApiKeyProvider.ACOUSTID -> R.string.provider_acoustid_field
+}
+
+private fun providerDialogHintRes(provider: ApiKeyProvider): Int = when (provider) {
+    ApiKeyProvider.GEMINI -> R.string.gemini_dialog_desc
+    ApiKeyProvider.DISCOGS -> R.string.provider_discogs_hint
+    ApiKeyProvider.MUSICBRAINZ -> R.string.provider_musicbrainz_hint
+    ApiKeyProvider.ACOUSTID -> R.string.provider_acoustid_hint
 }
 
 @Composable

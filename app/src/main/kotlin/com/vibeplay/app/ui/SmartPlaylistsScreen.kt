@@ -19,10 +19,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,8 +51,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vibeplay.app.R
+import com.vibeplay.app.data.ApiKeyTestResult
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
+import com.vibeplay.core.database.entity.PlaylistEntity
 import com.vibeplay.core.database.entity.TrackEntity
 import com.vibeplay.core.model.SmartPlaylistQuery
 import kotlinx.coroutines.launch
@@ -58,13 +62,16 @@ import kotlinx.coroutines.launch
 @Composable
 fun SmartPlaylistsScreen(
     allTracks: List<TrackEntity>,
+    savedSmartPlaylists: List<PlaylistEntity>,
     hasGeminiKey: Boolean,
     geminiOptIn: Boolean,
-    onParseNaturalLanguage: (String) -> SmartPlaylistQuery,
+    onParseNaturalLanguage: suspend (String) -> Pair<SmartPlaylistQuery, String?>,
     onExecuteQuery: suspend (SmartPlaylistQuery) -> List<String>,
     onPlayTrackIds: (List<String>) -> Unit,
+    onOpenSavedPlaylist: (PlaylistEntity) -> Unit,
     onSaveSmartPlaylist: (name: String, query: SmartPlaylistQuery, naturalQuery: String?) -> Unit,
     onSaveGeminiConfig: (apiKey: String, optIn: Boolean) -> Unit,
+    onTestGeminiKey: suspend (apiKeyDraft: String) -> ApiKeyTestResult,
     onClearGeminiKey: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -73,8 +80,14 @@ fun SmartPlaylistsScreen(
     val scope = rememberCoroutineScope()
 
     var naturalPrompt by remember { mutableStateOf("") }
+    var parseStatus by remember { mutableStateOf<String?>(null) }
+    var isParsing by remember { mutableStateOf(false) }
+
+    var artistFilter by remember { mutableStateOf("") }
+    var albumFilter by remember { mutableStateOf("") }
     var genreFilter by remember { mutableStateOf("") }
     var keyFilter by remember { mutableStateOf("") }
+    var camelotFilter by remember { mutableStateOf("") }
     var minBpm by remember { mutableFloatStateOf(0f) }
     var maxBpm by remember { mutableFloatStateOf(200f) }
     var minDanceability by remember { mutableFloatStateOf(0f) }
@@ -83,12 +96,16 @@ fun SmartPlaylistsScreen(
     var losslessOnly by remember { mutableStateOf(false) }
     var favoritesOnly by remember { mutableStateOf(false) }
     var scaleFilter by remember { mutableStateOf<String?>(null) }
+    var sortBy by remember { mutableStateOf("title") }
+    var ascending by remember { mutableStateOf(true) }
 
     var matchedIds by remember { mutableStateOf<List<String>>(emptyList()) }
     var showGeminiDialog by remember { mutableStateOf(false) }
     var showSaveDialog by remember { mutableStateOf(false) }
 
     val activeQuery = SmartPlaylistQuery(
+        artist = artistFilter.trim().ifEmpty { null },
+        album = albumFilter.trim().ifEmpty { null },
         genre = genreFilter.trim().ifEmpty { null },
         minBpm = minBpm.takeIf { it > 0f },
         maxBpm = maxBpm.takeIf { it < 200f },
@@ -96,11 +113,12 @@ fun SmartPlaylistsScreen(
         minEnergy = minEnergy.takeIf { it > 0f },
         musicalKey = keyFilter.trim().ifEmpty { null },
         musicalScale = scaleFilter,
+        camelotKey = camelotFilter.trim().ifEmpty { null },
         minPlayCount = minPlayCount.toInt().takeIf { it > 0 },
         losslessOnly = losslessOnly,
         favoritesOnly = favoritesOnly,
-        sortBy = if (minBpm > 0f || maxBpm < 200f) "bpm" else "title",
-        ascending = true,
+        sortBy = sortBy,
+        ascending = ascending,
     )
 
     LaunchedEffect(activeQuery, allTracks.size) {
@@ -115,7 +133,7 @@ fun SmartPlaylistsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Natural-Language Prompt Bar (Offline SQLite + Optional Keystore Gemini)
+        // Natural-Language Prompt Bar (Offline SQLite + Opt-In Keystore Gemini)
         item {
             Surface(
                 shape = RoundedCornerShape(4.dp),
@@ -153,7 +171,7 @@ fun SmartPlaylistsScreen(
                             contentDescription = stringResource(R.string.cd_gemini_key),
                             tint = if (hasGeminiKey && geminiOptIn) colors.phosphorMint else colors.onSurfaceVariant,
                             modifier = Modifier
-                                .size(20.dp)
+                                .size(22.dp)
                                 .clickable { showGeminiDialog = true },
                         )
                     }
@@ -179,17 +197,33 @@ fun SmartPlaylistsScreen(
                             },
                             style = mono.monoSm,
                             color = if (hasGeminiKey && geminiOptIn) colors.phosphorMint else colors.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
                         )
                         Button(
+                            enabled = !isParsing && naturalPrompt.isNotBlank(),
                             onClick = {
-                                val parsed = onParseNaturalLanguage(naturalPrompt)
-                                minBpm = parsed.minBpm ?: 0f
-                                maxBpm = parsed.maxBpm ?: 200f
-                                scaleFilter = parsed.musicalScale
-                                losslessOnly = parsed.losslessOnly
-                                favoritesOnly = parsed.favoritesOnly
                                 scope.launch {
+                                    isParsing = true
+                                    parseStatus = null
+                                    val (parsed, statusNote) = onParseNaturalLanguage(naturalPrompt)
+                                    artistFilter = parsed.artist.orEmpty()
+                                    albumFilter = parsed.album.orEmpty()
+                                    genreFilter = parsed.genre.orEmpty()
+                                    keyFilter = parsed.musicalKey.orEmpty()
+                                    camelotFilter = parsed.camelotKey.orEmpty()
+                                    minBpm = (parsed.minBpm ?: 0f).coerceIn(0f, 200f)
+                                    maxBpm = (parsed.maxBpm ?: 200f).coerceIn(40f, 200f)
+                                    minDanceability = (parsed.minDanceability ?: 0f).coerceIn(0f, 1f)
+                                    minEnergy = (parsed.minEnergy ?: 0f).coerceIn(0f, 1f)
+                                    minPlayCount = (parsed.minPlayCount ?: 0).toFloat().coerceIn(0f, 50f)
+                                    scaleFilter = parsed.musicalScale
+                                    losslessOnly = parsed.losslessOnly
+                                    favoritesOnly = parsed.favoritesOnly
+                                    sortBy = parsed.sortBy
+                                    ascending = parsed.ascending
                                     matchedIds = onExecuteQuery(parsed)
+                                    parseStatus = statusNote
+                                    isParsing = false
                                 }
                             },
                             shape = RoundedCornerShape(4.dp),
@@ -198,8 +232,24 @@ fun SmartPlaylistsScreen(
                                 contentColor = colors.onControlActive,
                             ),
                         ) {
-                            Text(stringResource(R.string.action_parse_rules))
+                            if (isParsing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = colors.onControlActive,
+                                )
+                            } else {
+                                Text(stringResource(R.string.action_parse_rules))
+                            }
                         }
+                    }
+
+                    parseStatus?.let { note ->
+                        Text(
+                            text = note,
+                            style = mono.monoSm,
+                            color = colors.phosphorMint,
+                        )
                     }
                 }
             }
@@ -217,11 +267,41 @@ fun SmartPlaylistsScreen(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(
-                        text = stringResource(R.string.smart_rules_heading),
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = colors.onSurface,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.smart_rules_heading),
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = colors.onSurface,
+                        )
+                        TextButton(
+                            onClick = {
+                                artistFilter = ""
+                                albumFilter = ""
+                                genreFilter = ""
+                                keyFilter = ""
+                                camelotFilter = ""
+                                minBpm = 0f
+                                maxBpm = 200f
+                                minDanceability = 0f
+                                minEnergy = 0f
+                                minPlayCount = 0f
+                                scaleFilter = null
+                                losslessOnly = false
+                                favoritesOnly = false
+                                sortBy = "title"
+                                ascending = true
+                                parseStatus = null
+                            },
+                        ) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(stringResource(R.string.action_reset_rules), color = colors.onSurfaceVariant)
+                        }
+                    }
 
                     RuleSlider(
                         label = stringResource(R.string.smart_min_bpm_format, minBpm.toInt()),
@@ -256,6 +336,23 @@ fun SmartPlaylistsScreen(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
+                            value = artistFilter,
+                            onValueChange = { artistFilter = it },
+                            label = { Text(stringResource(R.string.smart_artist_label)) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = albumFilter,
+                            onValueChange = { albumFilter = it },
+                            label = { Text(stringResource(R.string.smart_album_label)) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
                             value = genreFilter,
                             onValueChange = { genreFilter = it },
                             label = { Text(stringResource(R.string.smart_genre_label)) },
@@ -272,7 +369,11 @@ fun SmartPlaylistsScreen(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(null to R.string.smart_scale_any, "minor" to R.string.smart_scale_minor, "major" to R.string.smart_scale_major).forEach { (value, labelRes) ->
+                        listOf(
+                            null to R.string.smart_scale_any,
+                            "minor" to R.string.smart_scale_minor,
+                            "major" to R.string.smart_scale_major,
+                        ).forEach { (value, labelRes) ->
                             val selected = scaleFilter == value
                             Surface(
                                 shape = RoundedCornerShape(4.dp),
@@ -302,6 +403,55 @@ fun SmartPlaylistsScreen(
                         checked = favoritesOnly,
                         onCheckedChange = { favoritesOnly = it },
                     )
+                }
+            }
+        }
+
+        // Saved Smart Playlists Quick Access
+        if (savedSmartPlaylists.isNotEmpty()) {
+            item {
+                Text(
+                    text = stringResource(R.string.smart_saved_heading),
+                    style = mono.monoSm,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            items(savedSmartPlaylists, key = { "saved-${it.id}" }) { playlist ->
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = colors.surfaceElevated,
+                    border = BorderStroke(1.dp, colors.divider),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenSavedPlaylist(playlist) },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = playlist.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.onSurface,
+                            )
+                            playlist.naturalQuery?.takeIf { it.isNotBlank() }?.let { nq ->
+                                Text(
+                                    text = nq,
+                                    style = mono.monoSm,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Text(
+                            text = stringResource(R.string.badge_smart_playlist),
+                            style = mono.monoSm,
+                            color = colors.phosphorMint,
+                        )
+                    }
                 }
             }
         }
@@ -344,14 +494,18 @@ fun SmartPlaylistsScreen(
             }
         }
 
-        items(matchedTracks.take(25), key = { it.id }) { track ->
+        items(matchedTracks.take(40), key = { it.id }) { track ->
             Surface(
                 shape = RoundedCornerShape(4.dp),
                 color = colors.surfaceRecessed,
                 border = BorderStroke(1.dp, colors.divider),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable { onPlayTrackIds(matchedIds) },
+                    .clickable {
+                        val startIdx = matchedIds.indexOf(track.id).coerceAtLeast(0)
+                        val reordered = matchedIds.drop(startIdx) + matchedIds.take(startIdx)
+                        onPlayTrackIds(reordered)
+                    },
             ) {
                 Row(
                     modifier = Modifier
@@ -415,6 +569,9 @@ fun SmartPlaylistsScreen(
     if (showGeminiDialog) {
         var keyDraft by remember { mutableStateOf("") }
         var optInDraft by remember { mutableStateOf(geminiOptIn) }
+        var testResult by remember { mutableStateOf<ApiKeyTestResult?>(null) }
+        var testing by remember { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = { showGeminiDialog = false },
             containerColor = colors.surfaceElevated,
@@ -428,7 +585,10 @@ fun SmartPlaylistsScreen(
                     )
                     OutlinedTextField(
                         value = keyDraft,
-                        onValueChange = { keyDraft = it },
+                        onValueChange = {
+                            keyDraft = it
+                            testResult = null
+                        },
                         label = {
                             Text(
                                 if (hasGeminiKey) {
@@ -447,6 +607,36 @@ fun SmartPlaylistsScreen(
                         checked = optInDraft,
                         onCheckedChange = { optInDraft = it },
                     )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            enabled = !testing && (keyDraft.isNotBlank() || hasGeminiKey),
+                            onClick = {
+                                scope.launch {
+                                    testing = true
+                                    testResult = onTestGeminiKey(keyDraft)
+                                    testing = false
+                                }
+                            },
+                            shape = RoundedCornerShape(4.dp),
+                        ) {
+                            if (testing) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(stringResource(R.string.action_test_key))
+                            }
+                        }
+                        testResult?.let { res ->
+                            Text(
+                                text = res.message,
+                                style = mono.monoSm,
+                                color = if (res.success) colors.phosphorMint else colors.error,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {

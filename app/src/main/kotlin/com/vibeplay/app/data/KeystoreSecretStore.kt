@@ -11,20 +11,51 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
+ * Supported optional external API providers whose credentials are encrypted in
+ * hardware-backed Android Keystore (AES-256-GCM).
+ */
+enum class ApiKeyProvider(
+    val ivPrefKey: String,
+    val ctPrefKey: String,
+    val optInPrefKey: String,
+) {
+    GEMINI(
+        ivPrefKey = "gemini_iv",
+        ctPrefKey = "gemini_ct",
+        optInPrefKey = "gemini_opt_in",
+    ),
+    DISCOGS(
+        ivPrefKey = "discogs_iv",
+        ctPrefKey = "discogs_ct",
+        optInPrefKey = "discogs_opt_in",
+    ),
+    MUSICBRAINZ(
+        ivPrefKey = "musicbrainz_iv",
+        ctPrefKey = "musicbrainz_ct",
+        optInPrefKey = "musicbrainz_opt_in",
+    ),
+    ACOUSTID(
+        ivPrefKey = "acoustid_iv",
+        ctPrefKey = "acoustid_ct",
+        optInPrefKey = "acoustid_opt_in",
+    ),
+}
+
+/**
  * Hardware-backed Android Keystore secret storage using AES-256-GCM.
  *
- * Used strictly for optional user-supplied credentials (e.g., Gemini API key for
- * natural-language Smart Playlist parsing). Keys are never logged, never stored in
- * plaintext, and never backed up.
+ * Used strictly for optional user-supplied credentials (Gemini, Discogs,
+ * MusicBrainz contact/User-Agent, AcoustID). Keys are never logged, never stored
+ * in plaintext, and never backed up (`android:allowBackup="false"`).
  */
 class KeystoreSecretStore(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun saveGeminiApiKey(apiKey: String): Boolean {
-        val trimmed = apiKey.trim()
+    fun saveKey(provider: ApiKeyProvider, secret: String): Boolean {
+        val trimmed = secret.trim()
         if (trimmed.isEmpty()) {
-            clearGeminiApiKey()
+            clearKey(provider)
             return true
         }
         return runCatching {
@@ -33,16 +64,16 @@ class KeystoreSecretStore(context: Context) {
             val iv = cipher.iv
             val ciphertext = cipher.doFinal(trimmed.toByteArray(Charsets.UTF_8))
             prefs.edit()
-                .putString(KEY_GEMINI_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-                .putString(KEY_GEMINI_CT, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+                .putString(provider.ivPrefKey, Base64.encodeToString(iv, Base64.NO_WRAP))
+                .putString(provider.ctPrefKey, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
                 .apply()
             true
         }.getOrDefault(false)
     }
 
-    fun getGeminiApiKey(): String? {
-        val ivB64 = prefs.getString(KEY_GEMINI_IV, null) ?: return null
-        val ctB64 = prefs.getString(KEY_GEMINI_CT, null) ?: return null
+    fun getKey(provider: ApiKeyProvider): String? {
+        val ivB64 = prefs.getString(provider.ivPrefKey, null) ?: return null
+        val ctB64 = prefs.getString(provider.ctPrefKey, null) ?: return null
         return runCatching {
             val iv = Base64.decode(ivB64, Base64.NO_WRAP)
             val ct = Base64.decode(ctB64, Base64.NO_WRAP)
@@ -52,21 +83,44 @@ class KeystoreSecretStore(context: Context) {
         }.getOrNull()
     }
 
-    fun hasGeminiApiKey(): Boolean =
-        prefs.contains(KEY_GEMINI_IV) && prefs.contains(KEY_GEMINI_CT)
+    fun hasKey(provider: ApiKeyProvider): Boolean =
+        prefs.contains(provider.ivPrefKey) && prefs.contains(provider.ctPrefKey)
 
-    fun clearGeminiApiKey() {
+    fun clearKey(provider: ApiKeyProvider) {
         prefs.edit()
-            .remove(KEY_GEMINI_IV)
-            .remove(KEY_GEMINI_CT)
+            .remove(provider.ivPrefKey)
+            .remove(provider.ctPrefKey)
             .apply()
     }
 
-    fun isGeminiOptInEnabled(): Boolean = prefs.getBoolean(KEY_GEMINI_OPT_IN, false)
+    fun isOptInEnabled(provider: ApiKeyProvider): Boolean =
+        prefs.getBoolean(provider.optInPrefKey, false)
 
-    fun setGeminiOptInEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_GEMINI_OPT_IN, enabled).apply()
+    fun setOptInEnabled(provider: ApiKeyProvider, enabled: Boolean) {
+        prefs.edit().putBoolean(provider.optInPrefKey, enabled).apply()
     }
+
+    fun hasAnyKey(): Boolean = ApiKeyProvider.entries.any { hasKey(it) }
+
+    fun configuredProvidersCount(): Int = ApiKeyProvider.entries.count { hasKey(it) }
+
+    fun clearAllKeys() {
+        val editor = prefs.edit()
+        ApiKeyProvider.entries.forEach { provider ->
+            editor.remove(provider.ivPrefKey)
+            editor.remove(provider.ctPrefKey)
+            editor.putBoolean(provider.optInPrefKey, false)
+        }
+        editor.apply()
+    }
+
+    // Backwards-compatible Gemini convenience accessors
+    fun saveGeminiApiKey(apiKey: String): Boolean = saveKey(ApiKeyProvider.GEMINI, apiKey)
+    fun getGeminiApiKey(): String? = getKey(ApiKeyProvider.GEMINI)
+    fun hasGeminiApiKey(): Boolean = hasKey(ApiKeyProvider.GEMINI)
+    fun clearGeminiApiKey() = clearKey(ApiKeyProvider.GEMINI)
+    fun isGeminiOptInEnabled(): Boolean = isOptInEnabled(ApiKeyProvider.GEMINI)
+    fun setGeminiOptInEnabled(enabled: Boolean) = setOptInEnabled(ApiKeyProvider.GEMINI, enabled)
 
     private fun getOrCreateSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -92,8 +146,5 @@ class KeystoreSecretStore(context: Context) {
         private const val GCM_TAG_BITS = 128
         private const val KEY_ALIAS = "vibeplay_gemini_api_key_v1"
         private const val PREFS_NAME = "vibeplay_secure_secrets"
-        private const val KEY_GEMINI_IV = "gemini_iv"
-        private const val KEY_GEMINI_CT = "gemini_ct"
-        private const val KEY_GEMINI_OPT_IN = "gemini_opt_in"
     }
 }

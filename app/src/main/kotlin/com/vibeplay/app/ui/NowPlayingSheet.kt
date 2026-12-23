@@ -43,6 +43,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -89,6 +90,9 @@ fun NowPlayingScreen(
     currentQueueIndex: Int,
     sleepTimerPreset: SleepTimerPreset,
     lyricsLines: List<LrcLine>,
+    plainLyricsText: String? = null,
+    onImportLocalLyrics: () -> Unit = {},
+    onFetchLyricsOnline: () -> Unit = {},
     onClose: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
@@ -220,18 +224,49 @@ fun NowPlayingScreen(
             ) {
                 if (showLyrics) {
                     val activeIdx = LrcLyricsParser.activeLineIndex(lyricsLines, positionMs)
-                    if (lyricsLines.isEmpty()) {
-                        Box(
+                    if (lyricsLines.isEmpty() && plainLyricsText.isNullOrBlank()) {
+                        Column(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(24.dp),
-                            contentAlignment = Alignment.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
                         ) {
                             Text(
                                 text = stringResource(R.string.lyrics_empty_message),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = colors.onSurfaceVariant,
                             )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedButton(
+                                    onClick = onImportLocalLyrics,
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_import_lrc))
+                                }
+                                OutlinedButton(
+                                    onClick = onFetchLyricsOnline,
+                                    shape = RoundedCornerShape(4.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_fetch_lyrics_online))
+                                }
+                            }
+                        }
+                    } else if (lyricsLines.isEmpty() && !plainLyricsText.isNullOrBlank()) {
+                        val plainLines = remember(plainLyricsText) { plainLyricsText.lines() }
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            itemsIndexed(plainLines) { _, line ->
+                                Text(
+                                    text = line,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = colors.onSurface,
+                                )
+                            }
                         }
                     } else {
                         LazyColumn(
