@@ -262,22 +262,13 @@ fun NowPlayingScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        Box(
+                        ArtworkThumbnail(
+                            artUri = track?.artUri,
+                            size = 280.dp,
                             modifier = Modifier
                                 .weight(1f)
-                                .aspectRatio(1f)
-                                .clip(RoundedCornerShape(4.dp))
-                                .background(colors.surfaceElevated)
-                                .border(1.dp, colors.divider, RoundedCornerShape(4.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Album,
-                                contentDescription = null,
-                                tint = colors.onSurfaceVariant,
-                                modifier = Modifier.size(64.dp),
-                            )
-                        }
+                                .aspectRatio(1f),
+                        )
 
                         if (showVisualizer) {
                             Spacer(modifier = Modifier.height(14.dp))

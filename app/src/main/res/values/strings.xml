@@ -250,6 +250,45 @@
     <string name="wrapped_debug_seed">Seed Sample Play History</string>
     <string name="wrapped_debug_clear">Clear Sample History</string>
 
+    <!-- UAPP-Inspired Detail Screens & Track Actions -->
+    <string name="detail_album_label">ALBUM</string>
+    <string name="detail_artist_label">ARTIST</string>
+    <string name="detail_genre_label">GENRE</string>
+    <string name="detail_playlist_label">PLAYLIST</string>
+    <string name="detail_format_summary">%1$s · %2$d/%3$d</string>
+    <string name="detail_disc_heading">DISC %1$d</string>
+    <string name="detail_artist_counts_format">%1$d ALBUMS · %2$d TRACKS</string>
+    <string name="detail_albums_heading">ALBUMS</string>
+    <string name="detail_tracks_heading">TRACKS</string>
+    <string name="detail_selected_count">%1$d SELECTED</string>
+    <string name="detail_save_selection_title">Save Selection as Playlist</string>
+    <string name="action_shuffle">Shuffle</string>
+    <string name="action_play_now">Play Now</string>
+    <string name="action_play_next">Play Next</string>
+    <string name="action_add_to_queue">Add to Queue</string>
+    <string name="action_add_favorite">Add to Favorites</string>
+    <string name="action_remove_favorite">Remove Favorite</string>
+    <string name="action_go_to_album">Go to Album</string>
+    <string name="action_go_to_artist">Go to Artist</string>
+    <string name="action_track_info">Track Technical Info</string>
+    <string name="info_dialog_title">Audio Track Specs</string>
+    <string name="info_title">TITLE</string>
+    <string name="info_artist">ARTIST</string>
+    <string name="info_album">ALBUM</string>
+    <string name="info_codec">CODEC</string>
+    <string name="info_sample_rate">SAMPLE RATE</string>
+    <string name="info_bit_depth">BIT DEPTH</string>
+    <string name="info_channels">CHANNELS</string>
+    <string name="info_bitrate">BITRATE</string>
+    <string name="info_duration">DURATION</string>
+    <string name="info_bpm">BPM</string>
+    <string name="info_key">KEY</string>
+    <string name="info_replaygain">REPLAYGAIN</string>
+    <string name="info_play_count">PLAYS</string>
+    <string name="cd_back">Go back</string>
+    <string name="cd_multi_select">Toggle multi-select</string>
+    <string name="cd_track_options">Track options</string>
+
     <!-- Accessibility -->
     <string name="cd_search_library">Search library</string>
     <string name="cd_open_wrapped">Open Aura Wrapped</string>

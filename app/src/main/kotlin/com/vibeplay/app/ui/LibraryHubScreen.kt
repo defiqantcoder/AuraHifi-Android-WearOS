@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -94,7 +95,11 @@ fun LibraryHubScreen(
     onAddMusicFolder: () -> Unit,
     onPlayTracks: (List<TrackEntity>, Int) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
-    onPlayPlaylist: (PlaylistEntity) -> Unit,
+    onOpenAlbum: (AlbumEntity) -> Unit,
+    onOpenArtist: (ArtistEntity) -> Unit,
+    onOpenGenre: (String) -> Unit,
+    onOpenPlaylist: (PlaylistEntity) -> Unit,
+    onOpenTrackMenu: (TrackEntity) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -267,6 +272,7 @@ fun LibraryHubScreen(
                                         onPlayTracks(activeListTracks, idx)
                                     },
                                     onToggleFavorite = { onToggleFavorite(track) },
+                                    onOpenMenu = { onOpenTrackMenu(track) },
                                 )
                             }
                         }
@@ -283,18 +289,21 @@ fun LibraryHubScreen(
                                 border = BorderStroke(1.dp, colors.divider),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        val albumTracks = tracks.filter { it.albumId == album.id }
-                                        if (albumTracks.isNotEmpty()) onPlayTracks(albumTracks, 0)
-                                    },
+                                    .clickable { onOpenAlbum(album) },
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(14.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    ArtworkThumbnail(
+                                        artUri = album.artUri ?: tracks.firstOrNull {
+                                            it.albumId == album.id && !it.artUri.isNullOrBlank()
+                                        }?.artUri,
+                                        size = 48.dp,
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = album.title,
@@ -330,10 +339,7 @@ fun LibraryHubScreen(
                                 border = BorderStroke(1.dp, colors.divider),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
-                                        val artistTracks = tracks.filter { it.artistId == artist.id }
-                                        if (artistTracks.isNotEmpty()) onPlayTracks(artistTracks, 0)
-                                    },
+                                    .clickable { onOpenArtist(artist) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -366,7 +372,7 @@ fun LibraryHubScreen(
                                 border = BorderStroke(1.dp, colors.divider),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onPlayTracks(genreTracks, 0) },
+                                    .clickable { onOpenGenre(genre) },
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -458,7 +464,7 @@ fun LibraryHubScreen(
                                     border = BorderStroke(1.dp, colors.divider),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { onPlayPlaylist(playlist) },
+                                        .clickable { onOpenPlaylist(playlist) },
                                 ) {
                                     Row(
                                         modifier = Modifier
@@ -656,6 +662,7 @@ private fun TrackRowCard(
     isCurrent: Boolean,
     onClick: () -> Unit,
     onToggleFavorite: () -> Unit,
+    onOpenMenu: () -> Unit,
 ) {
     val colors = LocalAuraColors.current
     val mono = LocalAuraMono.current
@@ -673,10 +680,11 @@ private fun TrackRowCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            ArtworkThumbnail(artUri = track.artUri, size = 40.dp)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,
@@ -695,13 +703,11 @@ private fun TrackRowCard(
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = stringResource(R.string.track_meta_format, codec, rate),
                 style = mono.monoSm,
                 color = colors.onSurfaceVariant,
             )
-            Spacer(modifier = Modifier.width(8.dp))
             Icon(
                 imageVector = if (track.isFavorite) Icons.Outlined.Favorite else Icons.Outlined.FavoriteBorder,
                 contentDescription = stringResource(R.string.cd_toggle_favorite),
@@ -709,6 +715,14 @@ private fun TrackRowCard(
                 modifier = Modifier
                     .size(20.dp)
                     .clickable(onClick = onToggleFavorite),
+            )
+            Icon(
+                imageVector = Icons.Outlined.MoreVert,
+                contentDescription = stringResource(R.string.cd_track_options),
+                tint = colors.onSurfaceVariant,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clickable(onClick = onOpenMenu),
             )
         }
     }

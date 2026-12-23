@@ -71,12 +71,19 @@ import com.vibeplay.app.data.LrcLine
 import com.vibeplay.app.data.LrcLyricsParser
 import com.vibeplay.app.data.WrappedShareCardRenderer
 import com.vibeplay.app.ui.AddOnsScreen
+import com.vibeplay.app.ui.AlbumDetailScreen
+import com.vibeplay.app.ui.ArtistDetailScreen
+import com.vibeplay.app.ui.LibraryDetailDestination
 import com.vibeplay.app.ui.LibraryHubScreen
 import com.vibeplay.app.ui.NowPlayingScreen
 import com.vibeplay.app.ui.SettingsScreen
 import com.vibeplay.app.ui.SignalPathSheet
 import com.vibeplay.app.ui.SmartPlaylistsScreen
+import com.vibeplay.app.ui.TrackActionSheet
+import com.vibeplay.app.ui.TrackCollectionDetailScreen
+import com.vibeplay.app.ui.TrackTechnicalInfoDialog
 import com.vibeplay.app.ui.WrappedScreen
+import com.vibeplay.core.database.entity.TrackEntity
 import com.vibeplay.core.database.WrappedReport
 import com.vibeplay.core.database.WrappedTimeframe
 import com.vibeplay.app.ui.theme.AuraHiFiTheme
@@ -150,6 +157,9 @@ private fun TactileInstrumentShell(
     var showSignalPathSheet by remember { mutableStateOf(false) }
     var showNowPlaying by remember { mutableStateOf(false) }
     var showWrapped by remember { mutableStateOf(false) }
+    var detailStack by remember { mutableStateOf<List<LibraryDetailDestination>>(emptyList()) }
+    var activeActionTrack by remember { mutableStateOf<TrackEntity?>(null) }
+    var infoDialogTrack by remember { mutableStateOf<TrackEntity?>(null) }
     var wrappedTimeframe by remember { mutableStateOf(WrappedTimeframe.LAST_30_DAYS) }
     var wrappedCustomStart by remember { mutableStateOf<Long?>(null) }
     var wrappedCustomEnd by remember { mutableStateOf<Long?>(null) }
@@ -182,10 +192,11 @@ private fun TactileInstrumentShell(
     }
 
     // Intuitive Android Back button / edge-swipe navigation
-    BackHandler(enabled = showNowPlaying || showWrapped || showSearchBar || selectedNav != 0) {
+    BackHandler(enabled = showNowPlaying || showWrapped || detailStack.isNotEmpty() || showSearchBar || selectedNav != 0) {
         when {
             showNowPlaying -> showNowPlaying = false
             showWrapped -> showWrapped = false
+            detailStack.isNotEmpty() -> detailStack = detailStack.dropLast(1)
             showSearchBar -> {
                 showSearchBar = false
                 searchQuery = ""
@@ -531,49 +542,200 @@ private fun TactileInstrumentShell(
             .padding(innerPadding)
 
         when (selectedNav) {
-            0 -> LibraryHubScreen(
-                tracks = tracks,
-                albums = albums,
-                artists = artists,
-                folders = folders,
-                playlists = playlists,
-                currentTrackId = queueState.currentTrackId,
-                activeDevice = activeDevice,
-                isScanning = scanProgress.isScanning,
-                searchQuery = searchQuery,
-                showSearchBar = showSearchBar,
-                onSearchQueryChange = { searchQuery = it },
-                onAddMusicFolder = { folderPickerLauncher.launch(null) },
-                onPlayTracks = { list, idx ->
-                    val ids = list.map { it.id }
-                    coroutineScope.launch {
-                        appGraph.playTrackById(
-                            trackId = ids[idx],
-                            queueTrackIds = ids,
-                            startIndex = idx,
-                            autoPlay = true,
-                        )
-                        showNowPlaying = true
-                    }
-                },
-                onToggleFavorite = { track ->
-                    coroutineScope.launch(Dispatchers.IO) {
-                        libraryDao.setFavorite(track.id, !track.isFavorite)
-                    }
-                },
-                onPlayPlaylist = { playlist: PlaylistEntity ->
-                    coroutineScope.launch {
-                        val ids = withContext(Dispatchers.IO) {
-                            appGraph.database.playlistDao().getPlaylistTracksOnce(playlist.id).map { it.id }
-                        }
-                        if (ids.isNotEmpty()) {
-                            appGraph.playTrackById(ids.first(), ids, 0, autoPlay = true)
+            0 -> {
+                val activeDetail = detailStack.lastOrNull()
+                val playCollection: (List<TrackEntity>, Int, Boolean) -> Unit = { list, idx, shuffle ->
+                    if (list.isNotEmpty()) {
+                        val ordered = if (shuffle) list.shuffled() else list
+                        val startIdx = if (shuffle) 0 else idx.coerceIn(0, ordered.lastIndex)
+                        val ids = ordered.map { it.id }
+                        coroutineScope.launch {
+                            appGraph.queueManager.setQueue(ids, startIdx)
+                            if (shuffle) {
+                                appGraph.audioEngine.setShuffleEnabled(true)
+                            }
+                            appGraph.playTrackById(ids[startIdx], ids, startIdx, autoPlay = true)
                             showNowPlaying = true
                         }
                     }
-                },
-                modifier = contentModifier,
-            )
+                }
+                val queueCollection: (List<TrackEntity>) -> Unit = { list ->
+                    if (list.isNotEmpty()) {
+                        coroutineScope.launch {
+                            appGraph.queueManager.addToQueue(list.map { it.id })
+                        }
+                    }
+                }
+                val saveSelectionPlaylist: (String, List<TrackEntity>) -> Unit = { name, list ->
+                    if (list.isNotEmpty()) {
+                        coroutineScope.launch(Dispatchers.IO) {
+                            val nowMs = System.currentTimeMillis()
+                            val pid = "sel_$nowMs"
+                            appGraph.database.playlistDao().upsertPlaylist(
+                                PlaylistEntity(
+                                    id = pid,
+                                    name = name,
+                                    isSmart = false,
+                                    updatedAtMs = nowMs,
+                                ),
+                            )
+                            val entries = list.mapIndexed { i, t ->
+                                com.vibeplay.core.database.entity.PlaylistEntryEntity(
+                                    playlistId = pid,
+                                    trackId = t.id,
+                                    position = i,
+                                )
+                            }
+                            appGraph.database.playlistDao().insertPlaylistEntries(entries)
+                        }
+                    }
+                }
+
+                when (activeDetail) {
+                    is LibraryDetailDestination.Album -> {
+                        val album = albumsById[activeDetail.albumId]
+                        if (album != null) {
+                            AlbumDetailScreen(
+                                album = album,
+                                artistName = artistsById[album.artistId]?.name.orEmpty(),
+                                albumTracks = tracks.filter { it.albumId == album.id },
+                                currentTrackId = queueState.currentTrackId,
+                                onBack = { detailStack = detailStack.dropLast(1) },
+                                onOpenArtist = { artistId ->
+                                    detailStack = detailStack + LibraryDetailDestination.Artist(artistId)
+                                },
+                                onPlayTracks = playCollection,
+                                onQueueTracks = queueCollection,
+                                onSaveSelectedAsPlaylist = saveSelectionPlaylist,
+                                onToggleFavorite = { track ->
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        libraryDao.setFavorite(track.id, !track.isFavorite)
+                                    }
+                                },
+                                onOpenTrackMenu = { activeActionTrack = it },
+                                modifier = contentModifier,
+                            )
+                        } else {
+                            detailStack = detailStack.dropLast(1)
+                        }
+                    }
+
+                    is LibraryDetailDestination.Artist -> {
+                        val artist = artistsById[activeDetail.artistId]
+                        if (artist != null) {
+                            ArtistDetailScreen(
+                                artist = artist,
+                                artistAlbums = albums.filter { it.artistId == artist.id },
+                                artistTracks = tracks.filter { it.artistId == artist.id },
+                                currentTrackId = queueState.currentTrackId,
+                                onBack = { detailStack = detailStack.dropLast(1) },
+                                onOpenAlbum = { albumId ->
+                                    detailStack = detailStack + LibraryDetailDestination.Album(albumId)
+                                },
+                                onPlayTracks = playCollection,
+                                onQueueTracks = queueCollection,
+                                onToggleFavorite = { track ->
+                                    coroutineScope.launch(Dispatchers.IO) {
+                                        libraryDao.setFavorite(track.id, !track.isFavorite)
+                                    }
+                                },
+                                onOpenTrackMenu = { activeActionTrack = it },
+                                modifier = contentModifier,
+                            )
+                        } else {
+                            detailStack = detailStack.dropLast(1)
+                        }
+                    }
+
+                    is LibraryDetailDestination.Genre -> {
+                        val genreTracks = tracks.filter {
+                            it.genre.ifBlank { "Uncategorized" }.equals(activeDetail.genreName, ignoreCase = true)
+                        }
+                        TrackCollectionDetailScreen(
+                            headingLabel = stringResource(R.string.detail_genre_label),
+                            title = activeDetail.genreName,
+                            collectionTracks = genreTracks,
+                            artistNames = artistsById.mapValues { it.value.name },
+                            currentTrackId = queueState.currentTrackId,
+                            onBack = { detailStack = detailStack.dropLast(1) },
+                            onPlayTracks = playCollection,
+                            onQueueTracks = queueCollection,
+                            onSaveSelectedAsPlaylist = saveSelectionPlaylist,
+                            onToggleFavorite = { track ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    libraryDao.setFavorite(track.id, !track.isFavorite)
+                                }
+                            },
+                            onOpenTrackMenu = { activeActionTrack = it },
+                            modifier = contentModifier,
+                        )
+                    }
+
+                    is LibraryDetailDestination.Playlist -> {
+                        var playlistTracks by remember(activeDetail.playlistId) {
+                            mutableStateOf<List<TrackEntity>>(emptyList())
+                        }
+                        LaunchedEffect(activeDetail.playlistId, tracks.size) {
+                            playlistTracks = withContext(Dispatchers.IO) {
+                                appGraph.database.playlistDao().getPlaylistTracksOnce(activeDetail.playlistId)
+                            }
+                        }
+                        TrackCollectionDetailScreen(
+                            headingLabel = stringResource(R.string.detail_playlist_label),
+                            title = activeDetail.playlistName,
+                            collectionTracks = playlistTracks,
+                            artistNames = artistsById.mapValues { it.value.name },
+                            currentTrackId = queueState.currentTrackId,
+                            onBack = { detailStack = detailStack.dropLast(1) },
+                            onPlayTracks = playCollection,
+                            onQueueTracks = queueCollection,
+                            onSaveSelectedAsPlaylist = saveSelectionPlaylist,
+                            onToggleFavorite = { track ->
+                                coroutineScope.launch(Dispatchers.IO) {
+                                    libraryDao.setFavorite(track.id, !track.isFavorite)
+                                }
+                            },
+                            onOpenTrackMenu = { activeActionTrack = it },
+                            modifier = contentModifier,
+                        )
+                    }
+
+                    null -> LibraryHubScreen(
+                        tracks = tracks,
+                        albums = albums,
+                        artists = artists,
+                        folders = folders,
+                        playlists = playlists,
+                        currentTrackId = queueState.currentTrackId,
+                        activeDevice = activeDevice,
+                        isScanning = scanProgress.isScanning,
+                        searchQuery = searchQuery,
+                        showSearchBar = showSearchBar,
+                        onSearchQueryChange = { searchQuery = it },
+                        onAddMusicFolder = { folderPickerLauncher.launch(null) },
+                        onPlayTracks = { list, idx -> playCollection(list, idx, false) },
+                        onToggleFavorite = { track ->
+                            coroutineScope.launch(Dispatchers.IO) {
+                                libraryDao.setFavorite(track.id, !track.isFavorite)
+                            }
+                        },
+                        onOpenAlbum = { album ->
+                            detailStack = detailStack + LibraryDetailDestination.Album(album.id)
+                        },
+                        onOpenArtist = { artist ->
+                            detailStack = detailStack + LibraryDetailDestination.Artist(artist.id)
+                        },
+                        onOpenGenre = { genre ->
+                            detailStack = detailStack + LibraryDetailDestination.Genre(genre)
+                        },
+                        onOpenPlaylist = { playlist ->
+                            detailStack = detailStack + LibraryDetailDestination.Playlist(playlist.id, playlist.name)
+                        },
+                        onOpenTrackMenu = { activeActionTrack = it },
+                        modifier = contentModifier,
+                    )
+                }
+            }
 
             1 -> SmartPlaylistsScreen(
                 allTracks = tracks,
@@ -837,6 +999,52 @@ private fun TactileInstrumentShell(
                 )
             },
             onClose = { showWrapped = false },
+        )
+    }
+
+    activeActionTrack?.let { actionTrack ->
+        TrackActionSheet(
+            track = actionTrack,
+            artistName = artistsById[actionTrack.artistId]?.name.orEmpty(),
+            albumTitle = albumsById[actionTrack.albumId]?.title.orEmpty(),
+            onPlayNow = {
+                coroutineScope.launch {
+                    appGraph.playTrackById(actionTrack.id, listOf(actionTrack.id), 0, autoPlay = true)
+                    showNowPlaying = true
+                }
+            },
+            onPlayNext = {
+                coroutineScope.launch { appGraph.queueManager.playNext(actionTrack.id) }
+            },
+            onAddToQueue = {
+                coroutineScope.launch { appGraph.queueManager.addToQueue(listOf(actionTrack.id)) }
+            },
+            onToggleFavorite = {
+                coroutineScope.launch(Dispatchers.IO) {
+                    libraryDao.setFavorite(actionTrack.id, !actionTrack.isFavorite)
+                }
+            },
+            onGoToAlbum = {
+                selectedNav = 0
+                detailStack = detailStack + LibraryDetailDestination.Album(actionTrack.albumId)
+            },
+            onGoToArtist = {
+                selectedNav = 0
+                detailStack = detailStack + LibraryDetailDestination.Artist(actionTrack.artistId)
+            },
+            onShowInfo = {
+                infoDialogTrack = actionTrack
+            },
+            onDismiss = { activeActionTrack = null },
+        )
+    }
+
+    infoDialogTrack?.let { infoTrack ->
+        TrackTechnicalInfoDialog(
+            track = infoTrack,
+            artistName = artistsById[infoTrack.artistId]?.name.orEmpty(),
+            albumTitle = albumsById[infoTrack.albumId]?.title.orEmpty(),
+            onDismiss = { infoDialogTrack = null },
         )
     }
 }
