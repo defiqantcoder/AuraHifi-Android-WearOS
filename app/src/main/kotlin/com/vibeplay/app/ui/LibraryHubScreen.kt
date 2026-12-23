@@ -69,6 +69,7 @@ import com.vibeplay.app.ui.theme.LocalAuraMono
 import com.vibeplay.core.audio.DacDevice
 import com.vibeplay.core.audio.NativeUac2Bridge
 import com.vibeplay.core.audio.OutputType
+import com.vibeplay.core.database.SafLibraryScanner
 import com.vibeplay.core.database.entity.AlbumEntity
 import com.vibeplay.core.database.entity.ArtistEntity
 import com.vibeplay.core.database.entity.LibraryFolderEntity
@@ -185,20 +186,29 @@ fun LibraryHubScreen(
         }.sortedBy { it.name.lowercase() }
     }
 
-    // Album Artists strictly reflect AlbumEntity.artistId (populated from METADATA_KEY_ALBUMARTIST)
+    // Album Artists strictly show main/primary artists (stripping featured guests like "feat.", "ft.", ",")
     val albumArtists = remember(albums, artistsById, tracksByAlbumId, activeQuery) {
         val q = activeQuery.trim()
         albums
-            .groupBy { it.artistId }
-            .mapNotNull { (artistId, artistAlbums) ->
-                val artist = artistsById[artistId] ?: return@mapNotNull null
-                if (q.isNotEmpty() && !artist.name.contains(q, ignoreCase = true)) {
+            .groupBy { al ->
+                val rawName = artistsById[al.artistId]?.name.orEmpty()
+                SafLibraryScanner.extractPrimaryArtist(rawName).lowercase()
+            }
+            .mapNotNull { (normalizedKey, groupedAlbums) ->
+                if (normalizedKey.isBlank()) return@mapNotNull null
+                // Prefer the ArtistEntity whose name is already the clean primary artist name
+                val canonicalArtist = groupedAlbums
+                    .mapNotNull { artistsById[it.artistId] }
+                    .minByOrNull { it.name.length }
+                    ?: return@mapNotNull null
+                val displayName = SafLibraryScanner.extractPrimaryArtist(canonicalArtist.name)
+                if (q.isNotEmpty() && !displayName.contains(q, ignoreCase = true)) {
                     return@mapNotNull null
                 }
-                val albumTrackTotal = artistAlbums.sumOf { al ->
+                val albumTrackTotal = groupedAlbums.sumOf { al ->
                     tracksByAlbumId[al.id]?.size ?: al.trackCount
                 }
-                Triple(artist, artistAlbums.size, albumTrackTotal)
+                Triple(canonicalArtist.copy(name = displayName), groupedAlbums.size, albumTrackTotal)
             }
             .sortedBy { it.first.name.lowercase() }
     }

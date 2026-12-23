@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import com.vibeplay.app.data.AddonRegistry
 import com.vibeplay.app.data.KeystoreSecretStore
+import com.vibeplay.app.data.LocalAiConfigStore
 import com.vibeplay.app.data.MetadataAndLyricsEnricher
 import com.vibeplay.core.audio.AndroidDacMonitor
 import com.vibeplay.core.audio.SleepTimerController
@@ -48,12 +49,14 @@ class VibePlayAppGraph private constructor(context: Context) {
 
     val database: VibePlayDatabase = VibePlayDatabase.build(appContext)
     val secretStore: KeystoreSecretStore = KeystoreSecretStore(appContext)
+    val localAiConfigStore: LocalAiConfigStore = LocalAiConfigStore(appContext)
+    val addonRegistry: AddonRegistry = AddonRegistry()
     val enricher: MetadataAndLyricsEnricher = MetadataAndLyricsEnricher(
         context = appContext,
         libraryDao = database.libraryDao(),
         secretStore = secretStore,
+        addonRegistry = addonRegistry,
     )
-    val addonRegistry: AddonRegistry = AddonRegistry()
     val smartPlaylistEngine: RoomSmartPlaylistEngine = RoomSmartPlaylistEngine(database.libraryDao())
     val queueManager: QueueManager = QueueManager(database.queueDao(), database.playlistDao())
     val playlistManager: PlaylistManager = PlaylistManager(database.playlistDao(), database.libraryDao())

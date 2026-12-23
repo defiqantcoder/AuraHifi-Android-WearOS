@@ -3,6 +3,7 @@ package com.vibeplay.app.data
 import com.vibeplay.core.model.AddonCapability
 import com.vibeplay.core.model.AddonManifest
 import com.vibeplay.core.model.AddonPermissions
+import java.net.URI
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,34 @@ class AddonRegistry {
 
     fun requiresNetworkOptIn(manifest: AddonManifest): Boolean =
         AddonCapability.NETWORK_EXPLICIT_HOSTS in manifest.permissions.capabilities
+
+    fun allowedHostsFor(addonIds: Collection<String>): Set<String> =
+        _manifests.value
+            .filter { it.id in addonIds }
+            .flatMap { it.permissions.allowedHosts }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+    fun isHostAllowed(host: String, addonIds: Collection<String>): Boolean {
+        val normalized = host.trim().lowercase().trimEnd('.')
+        if (normalized.isEmpty()) return false
+        val allowed = allowedHostsFor(addonIds)
+        return allowed.any { pattern ->
+            normalized == pattern || normalized.endsWith(".$pattern")
+        }
+    }
+
+    /**
+     * Validates that [urlStr] uses HTTPS and targets a host explicitly declared in
+     * `allowedHosts` for one of [addonIds]. Prevents SSRF, cleartext leaks, and open redirects.
+     */
+    fun isUrlAllowed(urlStr: String, addonIds: Collection<String>): Boolean {
+        val uri = runCatching { URI(urlStr.trim()) }.getOrNull() ?: return false
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = uri.host?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return isHostAllowed(host, addonIds)
+    }
 
     companion object {
         const val ID_PEQ = "com.vibeplay.addon.peq"
@@ -88,7 +117,13 @@ class AddonRegistry {
                         AddonCapability.METADATA_READ,
                         AddonCapability.NETWORK_EXPLICIT_HOSTS,
                     ),
-                    allowedHosts = listOf("lrclib.net", "coverartarchive.org"),
+                    allowedHosts = listOf(
+                        "lrclib.net",
+                        "coverartarchive.org",
+                        "archive.org",
+                        "i.discogs.com",
+                        "mzstatic.com",
+                    ),
                     libraryRead = true,
                     maxMemoryMb = 32,
                 ),
@@ -107,7 +142,11 @@ class AddonRegistry {
                         AddonCapability.METADATA_WRITE,
                         AddonCapability.NETWORK_EXPLICIT_HOSTS,
                     ),
-                    allowedHosts = listOf("musicbrainz.org"),
+                    allowedHosts = listOf(
+                        "musicbrainz.org",
+                        "api.discogs.com",
+                        "itunes.apple.com",
+                    ),
                     libraryRead = true,
                     libraryWriteTags = true,
                     maxMemoryMb = 32,

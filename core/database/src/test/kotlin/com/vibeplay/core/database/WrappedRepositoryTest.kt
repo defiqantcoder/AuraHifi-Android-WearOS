@@ -161,4 +161,85 @@ class WrappedRepositoryTest {
         assertEquals(0, report.longestStreakDays)
         assertTrue(report.topTracks.isEmpty())
     }
+
+    @Test
+    fun isHiRes_isUnifiedBetweenTrackModelAndWrappedRepository() = runTest {
+        data class FormatCase(
+            val id: String,
+            val codec: String,
+            val bitDepth: Int?,
+            val sampleRateHz: Int?,
+            val isDsd: Boolean,
+            val expectedHiRes: Boolean,
+            val expectedLossless: Boolean,
+        )
+
+        val cases = listOf(
+            FormatCase("f24_48", "FLAC", 24, 48_000, false, expectedHiRes = true, expectedLossless = true),
+            FormatCase("f16_96", "WAV", 16, 96_000, false, expectedHiRes = true, expectedLossless = true),
+            FormatCase("f24_192", "FLAC", 24, 192_000, false, expectedHiRes = true, expectedLossless = true),
+            FormatCase("dsd64", "DSF", 16, 44_100, true, expectedHiRes = true, expectedLossless = true),
+            FormatCase("cd_flac", "FLAC", 16, 44_100, false, expectedHiRes = false, expectedLossless = true),
+            FormatCase("mp3_48", "MP3", 16, 48_000, false, expectedHiRes = false, expectedLossless = false),
+        )
+
+        val now = dayMs(2026, 12, 22, 20)
+        for (c in cases) {
+            val entity = TrackEntity(
+                id = c.id,
+                uri = "content://${c.id}",
+                title = c.id,
+                artistId = "ar1",
+                albumId = "al1",
+                durationMs = 180_000L,
+                sampleRateHz = c.sampleRateHz,
+                bitDepth = c.bitDepth,
+                codec = c.codec,
+                isDsd = c.isDsd,
+                addedAtMs = 1L,
+            )
+            val domainTrack = entity.toDomain()
+
+            val libDao = FakeLibraryDao().apply {
+                upsertArtists(listOf(ArtistEntity("ar1", "Artist")))
+                upsertAlbums(listOf(AlbumEntity("al1", "Album", "ar1")))
+                upsertTracks(listOf(entity))
+            }
+            val histDao = FakePlayHistoryDao().apply {
+                insert(
+                    PlayHistoryEntity(
+                        trackId = entity.id,
+                        timestampMs = now - 60_000L,
+                        durationPlayedMs = 180_000L,
+                        completed = true,
+                        outputDeviceName = "FiiO KA15",
+                        transportMode = OutputTransportMode.ANDROID14_BIT_PERFECT.name,
+                    ),
+                )
+            }
+            val repo = WrappedRepository(
+                playHistoryDao = histDao,
+                libraryDao = libDao,
+                playlistDao = FakePlaylistDao(),
+                zoneId = ZoneOffset.UTC,
+                clockMs = { now },
+            )
+            val report = repo.generateReport(WrappedTimeframe.ALL_TIME)
+
+            assertEquals("Track.isHiRes mismatch for ${c.id}", c.expectedHiRes, domainTrack.isHiRes)
+            assertEquals(
+                "WrappedRepository.hiResPercent mismatch for ${c.id}",
+                if (c.expectedHiRes) 100f else 0f,
+                report.hiResPercent,
+                0.01f,
+            )
+            assertEquals("Track.isLossless mismatch for ${c.id}", c.expectedLossless, domainTrack.isLossless)
+            assertEquals(
+                "WrappedRepository.losslessPercent mismatch for ${c.id}",
+                if (c.expectedLossless) 100f else 0f,
+                report.losslessPercent,
+                0.01f,
+            )
+        }
+    }
 }

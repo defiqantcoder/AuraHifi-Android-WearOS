@@ -1,5 +1,7 @@
 package com.vibeplay.core.audio
 
+import com.vibeplay.core.model.AudioOutputDefaults
+
 /**
  * Pure, honest telemetry evaluator that determines the exact [OutputTransportMode] and
  * builds structured [SignalPathStage] entries.
@@ -26,7 +28,7 @@ object SignalPathEvaluator {
     )
 
     fun evaluate(input: EvaluationInput): SignalPath {
-        val deviceName = input.activeDevice?.name ?: "Phone Speaker"
+        val deviceName = input.activeDevice?.name ?: AudioOutputDefaults.PHONE_SPEAKER
         val dspNames = buildList {
             addAll(input.activeDspStageNames)
             if (kotlin.math.abs(input.replayGainAppliedDb) > 0.05f) {

@@ -73,8 +73,11 @@ import com.vibeplay.app.data.ApiKeyProvider
 import com.vibeplay.app.data.ApiKeyTester
 import com.vibeplay.app.data.GeminiParseResult
 import com.vibeplay.app.data.GeminiSmartPlaylistClient
+import com.vibeplay.app.data.LocalAiParseResult
+import com.vibeplay.app.data.LocalAiSmartPlaylistClient
 import com.vibeplay.app.data.LrcLine
 import com.vibeplay.app.data.LrcLyricsParser
+import com.vibeplay.app.data.SmartPlaylistParserMode
 import com.vibeplay.app.data.WrappedShareCardRenderer
 import com.vibeplay.app.ui.AddOnsScreen
 import com.vibeplay.app.ui.AlbumActionSheet
@@ -210,6 +213,7 @@ private fun TactileInstrumentShell(
         configuredKeys = ApiKeyProvider.entries.associateWith { appGraph.secretStore.hasKey(it) }
         providerOptIns = ApiKeyProvider.entries.associateWith { appGraph.secretStore.isOptInEnabled(it) }
     }
+    var localAiConfig by remember { mutableStateOf(appGraph.localAiConfigStore.load()) }
     val snackbarHostState = remember { SnackbarHostState() }
     var pendingLyricsImportTrackId by remember { mutableStateOf<String?>(null) }
     var cachedLyricsRaw by remember { mutableStateOf<String?>(null) }
@@ -302,6 +306,16 @@ private fun TactileInstrumentShell(
             coroutineScope.launch {
                 appGraph.safLibraryScanner.scanTreeUri(treeUri)
             }
+        }
+    }
+
+    LaunchedEffect(scanProgress.isScanning, scanProgress.errorMessage) {
+        val err = scanProgress.errorMessage
+        if (!scanProgress.isScanning && !err.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(
+                context.getString(R.string.status_scan_error_format, err),
+            )
+            appGraph.safLibraryScanner.clearError()
         }
     }
 
@@ -682,13 +696,19 @@ private fun TactileInstrumentShell(
                     is LibraryDetailDestination.Artist -> {
                         val artist = artistsById[activeDetail.artistId]
                         if (artist != null) {
+                            val primaryName = com.vibeplay.core.database.SafLibraryScanner.extractPrimaryArtist(artist.name)
+                            val matchingArtistIds = artists.filter {
+                                it.id == artist.id ||
+                                    com.vibeplay.core.database.SafLibraryScanner.extractPrimaryArtist(it.name)
+                                        .equals(primaryName, ignoreCase = true)
+                            }.map { it.id }.toSet()
                             val artistTracks = tracks.filter { track ->
-                                track.artistId == artist.id || albumsById[track.albumId]?.artistId == artist.id
+                                track.artistId in matchingArtistIds || albumsById[track.albumId]?.artistId in matchingArtistIds
                             }
                             val artistAlbumIds = artistTracks.map { it.albumId }.toSet()
                             ArtistDetailScreen(
-                                artist = artist,
-                                artistAlbums = albums.filter { it.artistId == artist.id || it.id in artistAlbumIds },
+                                artist = artist.copy(name = primaryName),
+                                artistAlbums = albums.filter { it.artistId in matchingArtistIds || it.id in artistAlbumIds },
                                 artistTracks = artistTracks,
                                 currentTrackId = queueState.currentTrackId,
                                 onBack = { detailStack = detailStack.dropLast(1) },
@@ -861,20 +881,48 @@ private fun TactileInstrumentShell(
                 savedSmartPlaylists = playlists.filter { it.isSmart },
                 hasGeminiKey = hasGeminiKey,
                 geminiOptIn = geminiOptIn,
+                localAiConfig = localAiConfig,
+                onSelectParserMode = { mode ->
+                    localAiConfig = localAiConfig.copy(parserMode = mode)
+                    appGraph.localAiConfigStore.setParserMode(mode)
+                },
                 onParseNaturalLanguage = { prompt ->
-                    val storedKey = appGraph.secretStore.getGeminiApiKey()
-                    if (geminiOptIn && !storedKey.isNullOrBlank()) {
-                        when (val cloud = GeminiSmartPlaylistClient.parsePrompt(prompt, storedKey)) {
-                            is GeminiParseResult.Success ->
-                                cloud.query to "Parsed via ${cloud.modelUsed}"
-                            is GeminiParseResult.Failure -> {
-                                val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
-                                local to "Offline fallback (${cloud.reason})"
+                    when (localAiConfig.parserMode) {
+                        SmartPlaylistParserMode.LOCAL_AI -> {
+                            if (localAiConfig.enabled) {
+                                when (val localRes = LocalAiSmartPlaylistClient.parsePrompt(prompt, localAiConfig)) {
+                                    is LocalAiParseResult.Success ->
+                                        localRes.query to "Parsed via Local AI (${localRes.modelUsed})"
+                                    is LocalAiParseResult.Failure -> {
+                                        val fallback = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                                        fallback to "Offline fallback (${localRes.reason})"
+                                    }
+                                }
+                            } else {
+                                val fallback = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                                fallback to "Local AI disabled in Settings · used offline parser"
                             }
                         }
-                    } else {
-                        val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
-                        local to "Parsed with offline SQLite engine"
+                        SmartPlaylistParserMode.GEMINI_CLOUD -> {
+                            val storedKey = appGraph.secretStore.getGeminiApiKey()
+                            if (geminiOptIn && !storedKey.isNullOrBlank()) {
+                                when (val cloud = GeminiSmartPlaylistClient.parsePrompt(prompt, storedKey)) {
+                                    is GeminiParseResult.Success ->
+                                        cloud.query to "Parsed via ${cloud.modelUsed}"
+                                    is GeminiParseResult.Failure -> {
+                                        val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                                        local to "Offline fallback (${cloud.reason})"
+                                    }
+                                }
+                            } else {
+                                val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                                local to "Gemini key/opt-in not enabled · used offline parser"
+                            }
+                        }
+                        SmartPlaylistParserMode.OFFLINE_SQLITE -> {
+                            val local = appGraph.smartPlaylistEngine.parseNaturalLanguage(prompt)
+                            local to "Parsed with offline SQLite engine"
+                        }
                     }
                 },
                 onExecuteQuery = { q ->
@@ -1001,6 +1049,14 @@ private fun TactileInstrumentShell(
                 onTestApiKey = { provider, draft ->
                     val candidate = draft.trim().ifEmpty { appGraph.secretStore.getKey(provider).orEmpty() }
                     ApiKeyTester.test(provider, candidate)
+                },
+                localAiConfig = localAiConfig,
+                onSaveLocalAiConfig = { updated ->
+                    localAiConfig = updated
+                    appGraph.localAiConfigStore.save(updated)
+                },
+                onTestLocalAiConnection = { baseUrl, modelOverride ->
+                    LocalAiSmartPlaylistClient.testConnection(baseUrl, modelOverride)
                 },
                 onSelectTheme = onSelectTheme,
                 onToggleExclusiveMode = { enabled ->

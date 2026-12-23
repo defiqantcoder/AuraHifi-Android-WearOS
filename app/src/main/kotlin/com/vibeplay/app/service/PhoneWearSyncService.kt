@@ -13,6 +13,7 @@ import com.google.android.gms.wearable.MessageEvent
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
+import com.vibeplay.app.R
 import com.vibeplay.app.VibePlayAppGraph
 import com.vibeplay.core.database.dao.LibraryDao
 import com.vibeplay.core.database.entity.PlaylistEntryEntity
@@ -324,13 +325,14 @@ class PhoneWearSyncService : WearableListenerService() {
             BrowseType.PLAYLISTS -> {
                 val total = plDao.countPlaylists(isSmart = false, queryPattern = queryPattern)
                 val playlists = plDao.getPlaylistsPage(isSmart = false, queryPattern = queryPattern, limit = limit, offset = offset)
+                val playlistBadge = graph.appContext.getString(R.string.badge_manual_playlist)
                 LibraryPageResponse(
                     items = playlists.map { p ->
                         WearBrowseItem(
                             id = p.id,
                             type = BrowseType.PLAYLISTS,
                             title = p.name,
-                            subtitle = "PLAYLIST",
+                            subtitle = playlistBadge,
                             isPlayable = false,
                         )
                     },
@@ -341,13 +343,14 @@ class PhoneWearSyncService : WearableListenerService() {
             BrowseType.SMART_PLAYLISTS -> {
                 val total = plDao.countPlaylists(isSmart = true, queryPattern = queryPattern)
                 val playlists = plDao.getPlaylistsPage(isSmart = true, queryPattern = queryPattern, limit = limit, offset = offset)
+                val smartBadge = graph.appContext.getString(R.string.badge_smart_playlist)
                 LibraryPageResponse(
                     items = playlists.map { p ->
                         WearBrowseItem(
                             id = p.id,
                             type = BrowseType.SMART_PLAYLISTS,
                             title = p.name,
-                            subtitle = "SMART",
+                            subtitle = smartBadge,
                             isPlayable = false,
                         )
                     },

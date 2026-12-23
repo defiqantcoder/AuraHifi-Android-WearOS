@@ -17,6 +17,7 @@
     <string name="status_library_empty">0 LOSSLESS TRACKS</string>
     <string name="status_library_track_count">%1$d TRACKS INDEXED</string>
     <string name="status_scanning_progress">SCANNING · %1$d/%2$d FILES</string>
+    <string name="status_scan_error_format">Library scan error: %1$s</string>
 
     <!-- Navigation Tabs -->
     <string name="nav_library">Library</string>
@@ -152,6 +153,19 @@
     <string name="smart_nl_hint">e.g. lossless minor 115-128 bpm favorites</string>
     <string name="smart_mode_offline_local">OFFLINE SQLITE PARSER</string>
     <string name="smart_mode_gemini_ready">GEMINI KEYSTORE READY</string>
+    <string name="smart_mode_local_ai_ready">LOCAL AI (POCKETPAL) READY</string>
+    <string name="smart_mode_local_ai_disabled">ENABLE LOCAL AI IN SETTINGS</string>
+    <string name="smart_parser_offline">Offline</string>
+    <string name="smart_parser_local_ai">Local AI</string>
+    <string name="smart_parser_gemini">Gemini</string>
+    <string name="settings_local_ai_heading">LOCAL AI (POCKETPAL)</string>
+    <string name="settings_local_ai_desc">Connect an on-device OpenAI-compatible server (e.g. PocketPal AI on localhost) for private Smart Playlist parsing. No API key required.</string>
+    <string name="settings_local_ai_enable_label">Enable Local AI Parser</string>
+    <string name="settings_local_ai_url_label">Endpoint URL</string>
+    <string name="settings_local_ai_url_hint">http://127.0.0.1:8080</string>
+    <string name="settings_local_ai_model_label">Model Override (optional)</string>
+    <string name="settings_local_ai_model_hint">Leave blank for server default</string>
+    <string name="action_test_connection">Test Connection</string>
     <string name="smart_rules_heading">ACOUSTIC RULE BUILDER</string>
     <string name="smart_min_bpm_format">MIN BPM: %1$d</string>
     <string name="smart_max_bpm_format">MAX BPM: %1$d</string>

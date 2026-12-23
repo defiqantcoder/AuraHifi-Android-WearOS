@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import androidx.core.content.ContextCompat
+import com.vibeplay.core.model.AudioOutputDefaults
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,9 +61,50 @@ class AndroidDacMonitor(
     private val onOutputDisconnected: (reason: String) -> Unit = {},
 ) : DacMonitor {
 
+    internal data class AudioDeviceCandidate<T>(
+        val id: String,
+        val productName: String?,
+        val outputType: OutputType?,
+        val payload: T,
+    )
+
     companion object {
         const val ACTION_USB_PERMISSION = "com.vibeplay.aurahifi.USB_PERMISSION"
         private val DEFAULT_UAC2_RATES = listOf(44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 384_000)
+
+        /**
+         * Resolves the Android `AudioDeviceInfo` strictly scoped to [deviceId]:
+         * 1. Exact ID match in [audioDevices] first (e.g. `audio:12`).
+         * 2. If [deviceId] is a known `usb:<id>` entry in [usbProductNamesById], match a USB
+         *    audio output with the same product name; only fall back to a USB audio output when
+         *    there is unambiguously a single USB device in both maps.
+         * 3. Never fall back to an unrelated USB DAC when [deviceId] is unknown or non-USB.
+         */
+        internal fun <T> resolveAudioDeviceForId(
+            deviceId: String,
+            audioDevices: Map<String, AudioDeviceCandidate<T>>,
+            usbProductNamesById: Map<String, String?>,
+        ): T? {
+            audioDevices[deviceId]?.let { return it.payload }
+
+            if (!usbProductNamesById.containsKey(deviceId)) return null
+
+            val usbCandidates = audioDevices.values.filter { it.outputType == OutputType.USB_DAC }
+            if (usbCandidates.isEmpty()) return null
+
+            val requestedName = usbProductNamesById[deviceId]?.trim()?.takeIf { it.isNotEmpty() }
+            if (requestedName != null) {
+                usbCandidates.firstOrNull {
+                    it.productName?.trim()?.equals(requestedName, ignoreCase = true) == true
+                }?.let { return it.payload }
+            }
+
+            return if (usbProductNamesById.size == 1 && usbCandidates.size == 1) {
+                usbCandidates.single().payload
+            } else {
+                null
+            }
+        }
     }
 
     private val appContext = context.applicationContext
@@ -227,9 +269,22 @@ class AndroidDacMonitor(
         return target
     }
 
-    fun findAudioDeviceInfo(deviceId: String): AudioDeviceInfo? =
-        audioDeviceInfoMap[deviceId]
-            ?: audioDeviceInfoMap.values.firstOrNull { mapAudioDeviceType(it.type) == OutputType.USB_DAC }
+    fun findAudioDeviceInfo(deviceId: String): AudioDeviceInfo? {
+        val candidates = audioDeviceInfoMap.mapValues { (id, info) ->
+            AudioDeviceCandidate(
+                id = id,
+                productName = info.productName?.toString(),
+                outputType = mapAudioDeviceType(info.type),
+                payload = info,
+            )
+        }
+        val usbNames = usbDeviceMap.mapValues { (_, usb) -> usb.productName }
+        return resolveAudioDeviceForId(
+            deviceId = deviceId,
+            audioDevices = candidates,
+            usbProductNamesById = usbNames,
+        )
+    }
 
     override fun requestUsbPermission(deviceId: String) {
         val usbDevice = usbDeviceMap[deviceId] ?: return
@@ -353,10 +408,10 @@ class AndroidDacMonitor(
     }
 
     private fun defaultOutputName(type: OutputType): String = when (type) {
-        OutputType.USB_DAC -> "USB Audio DAC"
-        OutputType.WIRED_HEADSET -> "Wired Headphones"
-        OutputType.BLUETOOTH -> "Bluetooth Audio"
-        OutputType.SPEAKER -> "Phone Speaker"
+        OutputType.USB_DAC -> AudioOutputDefaults.USB_AUDIO_DAC
+        OutputType.WIRED_HEADSET -> AudioOutputDefaults.WIRED_HEADPHONES
+        OutputType.BLUETOOTH -> AudioOutputDefaults.BLUETOOTH_AUDIO
+        OutputType.SPEAKER -> AudioOutputDefaults.PHONE_SPEAKER
     }
 
     @Suppress("DEPRECATION")

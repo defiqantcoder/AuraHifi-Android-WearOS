@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import com.vibeplay.app.R
 import com.vibeplay.app.data.ApiKeyProvider
 import com.vibeplay.app.data.ApiKeyTestResult
+import com.vibeplay.app.data.LocalAiConfig
 import com.vibeplay.app.ui.theme.AuraThemeVariant
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
@@ -62,6 +63,11 @@ fun SettingsScreen(
     onClearApiKey: (ApiKeyProvider) -> Unit,
     onClearAllApiKeys: () -> Unit,
     onTestApiKey: suspend (ApiKeyProvider, draftSecret: String) -> ApiKeyTestResult,
+    localAiConfig: LocalAiConfig = LocalAiConfig(),
+    onSaveLocalAiConfig: (LocalAiConfig) -> Unit = {},
+    onTestLocalAiConnection: suspend (baseUrl: String, modelOverride: String) -> ApiKeyTestResult = { _, _ ->
+        ApiKeyTestResult(false, "Not configured")
+    },
     onSelectTheme: (AuraThemeVariant) -> Unit,
     onToggleExclusiveMode: (Boolean) -> Unit,
     onSelectReplayGain: (ReplayGainMode) -> Unit,
@@ -255,6 +261,118 @@ fun SettingsScreen(
                             Text(stringResource(R.string.action_clear_all_keys), color = colors.error)
                         }
                     }
+                }
+            }
+        }
+
+        // Local AI (PocketPal / OpenAI-Compatible) Card
+        item {
+            var localEnabled by remember(localAiConfig.enabled) { mutableStateOf(localAiConfig.enabled) }
+            var endpointDraft by remember(localAiConfig.baseUrl) { mutableStateOf(localAiConfig.baseUrl) }
+            var modelDraft by remember(localAiConfig.modelOverride) { mutableStateOf(localAiConfig.modelOverride) }
+            var testingLocalAi by remember { mutableStateOf(false) }
+            var localTestResult by remember { mutableStateOf<ApiKeyTestResult?>(null) }
+
+            SettingsCard(title = stringResource(R.string.settings_local_ai_heading)) {
+                Text(
+                    text = stringResource(R.string.settings_local_ai_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_local_ai_enable_label),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = localEnabled,
+                        onCheckedChange = { enabled ->
+                            localEnabled = enabled
+                            onSaveLocalAiConfig(
+                                localAiConfig.copy(
+                                    enabled = enabled,
+                                    baseUrl = endpointDraft.trim().ifEmpty { LocalAiConfig.DEFAULT_BASE_URL },
+                                    modelOverride = modelDraft.trim(),
+                                ),
+                            )
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = colors.onControlActive,
+                            checkedTrackColor = colors.phosphorMint,
+                        ),
+                    )
+                }
+                OutlinedTextField(
+                    value = endpointDraft,
+                    onValueChange = {
+                        endpointDraft = it
+                        localTestResult = null
+                    },
+                    label = { Text(stringResource(R.string.settings_local_ai_url_label)) },
+                    placeholder = { Text(stringResource(R.string.settings_local_ai_url_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = modelDraft,
+                    onValueChange = {
+                        modelDraft = it
+                        localTestResult = null
+                    },
+                    label = { Text(stringResource(R.string.settings_local_ai_model_label)) },
+                    placeholder = { Text(stringResource(R.string.settings_local_ai_model_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        enabled = !testingLocalAi,
+                        onClick = {
+                            scope.launch {
+                                testingLocalAi = true
+                                localTestResult = onTestLocalAiConnection(endpointDraft, modelDraft)
+                                testingLocalAi = false
+                            }
+                        },
+                        shape = RoundedCornerShape(4.dp),
+                    ) {
+                        if (testingLocalAi) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(stringResource(R.string.action_test_connection))
+                        }
+                    }
+                    TextButton(
+                        onClick = {
+                            onSaveLocalAiConfig(
+                                localAiConfig.copy(
+                                    enabled = localEnabled,
+                                    baseUrl = endpointDraft.trim().ifEmpty { LocalAiConfig.DEFAULT_BASE_URL },
+                                    modelOverride = modelDraft.trim(),
+                                ),
+                            )
+                            localTestResult = ApiKeyTestResult(true, "Saved")
+                        },
+                    ) {
+                        Text(stringResource(R.string.action_save), color = colors.signalAmber)
+                    }
+                }
+                localTestResult?.let { res ->
+                    Text(
+                        text = res.message,
+                        style = mono.monoSm,
+                        color = if (res.success) colors.phosphorMint else colors.error,
+                    )
                 }
             }
         }

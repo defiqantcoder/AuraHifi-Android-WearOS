@@ -44,10 +44,32 @@ data class Track(
     val addedAtMs: Long,
 ) {
     val isLossless: Boolean
-        get() = codec?.uppercase() in setOf("FLAC", "ALAC", "WAV", "AIFF", "DSD", "DSF", "DFF")
+        get() = isLosslessFormat(codec = codec, isDsd = isDsd)
 
     val isHiRes: Boolean
-        get() = isDsd || ((bitDepth ?: 0) >= 24 && (sampleRateHz ?: 0) >= 88_200)
+        get() = isHiResFormat(bitDepth = bitDepth, sampleRateHz = sampleRateHz, isDsd = isDsd)
+
+    companion object {
+        val LOSSLESS_CODECS: Set<String> = setOf("FLAC", "ALAC", "WAV", "AIFF", "DSD", "DSF", "DFF")
+        const val HI_RES_MIN_BIT_DEPTH: Int = 24
+        const val HI_RES_MIN_SAMPLE_RATE_HZ: Int = 88_200
+
+        fun isLosslessFormat(codec: String?, isDsd: Boolean = false): Boolean =
+            isDsd || codec?.uppercase() in LOSSLESS_CODECS
+
+        /**
+         * Unified Hi-Res Audio definition shared across domain models and Wrapped analytics:
+         * DSD streams, >= 24-bit PCM (e.g. 24/44.1, 24/48, 24/96), or >= 88.2 kHz sample rate.
+         */
+        fun isHiResFormat(
+            bitDepth: Int?,
+            sampleRateHz: Int?,
+            isDsd: Boolean = false,
+        ): Boolean =
+            isDsd ||
+                (bitDepth ?: 0) >= HI_RES_MIN_BIT_DEPTH ||
+                (sampleRateHz ?: 0) >= HI_RES_MIN_SAMPLE_RATE_HZ
+    }
 }
 
 @Serializable

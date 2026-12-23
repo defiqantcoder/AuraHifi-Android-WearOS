@@ -302,10 +302,32 @@ interface QueueDao {
 
 @Dao
 interface PlayHistoryDao {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Insert
     suspend fun insert(entry: PlayHistoryEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
+    suspend fun upsert(entry: PlayHistoryEntity): Long
+
+    @Query(
+        """
+        UPDATE play_history
+        SET timestamp_ms = :timestampMs,
+            duration_played_ms = :durationPlayedMs,
+            completed = 1,
+            output_device_name = :outputDeviceName,
+            transport_mode = :transportMode
+        WHERE id = :entryId
+        """,
+    )
+    suspend fun markCompleted(
+        entryId: Long,
+        timestampMs: Long,
+        durationPlayedMs: Long,
+        outputDeviceName: String,
+        transportMode: String,
+    )
+
+    @Upsert
     suspend fun insertAll(entries: List<PlayHistoryEntity>)
 
     @Query(

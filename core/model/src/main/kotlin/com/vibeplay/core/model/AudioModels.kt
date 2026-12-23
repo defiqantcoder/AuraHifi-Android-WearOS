@@ -2,6 +2,17 @@ package com.vibeplay.core.model
 
 import kotlinx.serialization.Serializable
 
+/**
+ * Shared fallback display names for audio output hardware across non-UI modules
+ * (`:core:audio`, `:core:database`).
+ */
+object AudioOutputDefaults {
+    const val PHONE_SPEAKER: String = "Phone Speaker"
+    const val USB_AUDIO_DAC: String = "USB Audio DAC"
+    const val WIRED_HEADPHONES: String = "Wired Headphones"
+    const val BLUETOOTH_AUDIO: String = "Bluetooth Audio"
+}
+
 @Serializable
 enum class OutputType {
     SPEAKER,

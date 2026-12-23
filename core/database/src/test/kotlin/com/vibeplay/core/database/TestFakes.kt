@@ -132,15 +132,49 @@ internal class FakePlaylistDao(
 internal class FakePlayHistoryDao : PlayHistoryDao {
     private var nextId = 1L
     val records = linkedMapOf<Long, PlayHistoryEntity>()
+    var insertCallCount: Int = 0
+        private set
+    var upsertCallCount: Int = 0
+        private set
+    var markCompletedCallCount: Int = 0
+        private set
 
     override suspend fun insert(entry: PlayHistoryEntity): Long {
+        insertCallCount++
         val id = if (entry.id > 0L) entry.id else nextId++
+        require(!records.containsKey(id)) { "Duplicate primary key $id on insert" }
         records[id] = entry.copy(id = id)
         return id
     }
 
+    override suspend fun upsert(entry: PlayHistoryEntity): Long {
+        upsertCallCount++
+        val id = if (entry.id > 0L) entry.id else nextId++
+        val existed = records.containsKey(id)
+        records[id] = entry.copy(id = id)
+        return if (existed) -1L else id
+    }
+
+    override suspend fun markCompleted(
+        entryId: Long,
+        timestampMs: Long,
+        durationPlayedMs: Long,
+        outputDeviceName: String,
+        transportMode: String,
+    ) {
+        markCompletedCallCount++
+        val existing = records[entryId] ?: return
+        records[entryId] = existing.copy(
+            timestampMs = timestampMs,
+            durationPlayedMs = durationPlayedMs,
+            completed = true,
+            outputDeviceName = outputDeviceName,
+            transportMode = transportMode,
+        )
+    }
+
     override suspend fun insertAll(entries: List<PlayHistoryEntity>) {
-        entries.forEach { insert(it) }
+        entries.forEach { upsert(it) }
     }
 
     override fun observeRange(startMs: Long, endMs: Long): Flow<List<PlayHistoryEntity>> =

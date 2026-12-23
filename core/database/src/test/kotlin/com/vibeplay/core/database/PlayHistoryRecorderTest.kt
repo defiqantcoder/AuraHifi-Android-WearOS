@@ -1,6 +1,7 @@
 package com.vibeplay.core.database
 
 import com.vibeplay.core.database.entity.TrackEntity
+import com.vibeplay.core.model.AudioOutputDefaults
 import com.vibeplay.core.model.OutputTransportMode
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -141,7 +142,7 @@ class PlayHistoryRecorderTest {
 
         assertEquals(1, historyDao.countAll())
         val entry = historyDao.records.values.first()
-        assertEquals("Phone Speaker", entry.outputDeviceName)
+        assertEquals(AudioOutputDefaults.PHONE_SPEAKER, entry.outputDeviceName)
         assertEquals(OutputTransportMode.FALLBACK_AAUDIO.name, entry.transportMode)
         assertFalse(entry.completed)
     }
@@ -172,6 +173,9 @@ class PlayHistoryRecorderTest {
         )
 
         assertEquals(1, historyDao.countAll())
+        assertEquals(1, historyDao.insertCallCount)
+        assertEquals(1, historyDao.markCompletedCallCount)
+        assertEquals(0, historyDao.upsertCallCount)
         assertEquals(1, libraryDao.playCountIncrements.size)
         val updated = historyDao.records.values.first()
         assertTrue(updated.completed)
@@ -193,6 +197,9 @@ class PlayHistoryRecorderTest {
         )
 
         assertEquals(1, historyDao.countAll())
+        assertEquals(0, historyDao.insertCallCount)
+        assertEquals(0, historyDao.markCompletedCallCount)
+        assertEquals(1, historyDao.upsertCallCount)
         assertEquals(1, libraryDao.playCountIncrements.size)
         val entry = historyDao.records.values.first()
         assertTrue(entry.completed)

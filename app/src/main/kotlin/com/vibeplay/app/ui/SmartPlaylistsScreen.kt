@@ -52,6 +52,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.vibeplay.app.R
 import com.vibeplay.app.data.ApiKeyTestResult
+import com.vibeplay.app.data.LocalAiConfig
+import com.vibeplay.app.data.SmartPlaylistParserMode
 import com.vibeplay.app.ui.theme.LocalAuraColors
 import com.vibeplay.app.ui.theme.LocalAuraMono
 import com.vibeplay.core.database.entity.PlaylistEntity
@@ -65,6 +67,8 @@ fun SmartPlaylistsScreen(
     savedSmartPlaylists: List<PlaylistEntity>,
     hasGeminiKey: Boolean,
     geminiOptIn: Boolean,
+    localAiConfig: LocalAiConfig = LocalAiConfig(),
+    onSelectParserMode: (SmartPlaylistParserMode) -> Unit = {},
     onParseNaturalLanguage: suspend (String) -> Pair<SmartPlaylistQuery, String?>,
     onExecuteQuery: suspend (SmartPlaylistQuery) -> List<String>,
     onPlayTrackIds: (List<String>) -> Unit,
@@ -184,19 +188,67 @@ fun SmartPlaylistsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
 
+                    // 3-Mode Parser Selector: Offline SQLite / Local AI (PocketPal) / Gemini Cloud
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            SmartPlaylistParserMode.OFFLINE_SQLITE to R.string.smart_parser_offline,
+                            SmartPlaylistParserMode.LOCAL_AI to R.string.smart_parser_local_ai,
+                            SmartPlaylistParserMode.GEMINI_CLOUD to R.string.smart_parser_gemini,
+                        ).forEach { (mode, labelRes) ->
+                            val selected = localAiConfig.parserMode == mode
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = if (selected) colors.controlActive else colors.surfaceRecessed,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (selected) colors.controlActive else colors.divider,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onSelectParserMode(mode) },
+                            ) {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = mono.monoSm,
+                                    color = if (selected) colors.onControlActive else colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (hasGeminiKey && geminiOptIn) {
-                                stringResource(R.string.smart_mode_gemini_ready)
-                            } else {
-                                stringResource(R.string.smart_mode_offline_local)
+                            text = when (localAiConfig.parserMode) {
+                                SmartPlaylistParserMode.LOCAL_AI -> if (localAiConfig.enabled) {
+                                    stringResource(R.string.smart_mode_local_ai_ready)
+                                } else {
+                                    stringResource(R.string.smart_mode_local_ai_disabled)
+                                }
+                                SmartPlaylistParserMode.GEMINI_CLOUD -> if (hasGeminiKey && geminiOptIn) {
+                                    stringResource(R.string.smart_mode_gemini_ready)
+                                } else {
+                                    stringResource(R.string.smart_mode_offline_local)
+                                }
+                                SmartPlaylistParserMode.OFFLINE_SQLITE ->
+                                    stringResource(R.string.smart_mode_offline_local)
                             },
                             style = mono.monoSm,
-                            color = if (hasGeminiKey && geminiOptIn) colors.phosphorMint else colors.onSurfaceVariant,
+                            color = when (localAiConfig.parserMode) {
+                                SmartPlaylistParserMode.LOCAL_AI ->
+                                    if (localAiConfig.enabled) colors.phosphorMint else colors.signalAmber
+                                SmartPlaylistParserMode.GEMINI_CLOUD ->
+                                    if (hasGeminiKey && geminiOptIn) colors.phosphorMint else colors.onSurfaceVariant
+                                SmartPlaylistParserMode.OFFLINE_SQLITE -> colors.onSurfaceVariant
+                            },
                             modifier = Modifier.weight(1f),
                         )
                         Button(

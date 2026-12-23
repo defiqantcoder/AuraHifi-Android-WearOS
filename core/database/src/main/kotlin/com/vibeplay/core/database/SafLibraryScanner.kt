@@ -26,6 +26,7 @@ data class LibraryScanProgress(
     val currentDirectory: String = "",
     val filesScanned: Int = 0,
     val tracksIndexed: Int = 0,
+    val failedFiles: Int = 0,
     val errorMessage: String? = null,
 )
 
@@ -83,6 +84,19 @@ class SafLibraryScanner(
             "front.jpg", "front.jpeg", "front.png",
             "album.jpg", "artwork.jpg",
         )
+
+        /**
+         * Extracts the primary/main artist name by stripping featured credits
+         * (e.g. "Kendrick Lamar feat. SZA" -> "Kendrick Lamar", "Drake (ft. Future)" -> "Drake").
+         */
+        fun extractPrimaryArtist(raw: String): String {
+            val cleaned = raw
+                .replace(Regex("""\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with|prod\.?)\b[^\)\]]*[\)\]]""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s+(?:feat\.?|ft\.?|featuring|with|prod\.?)\b.*$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\s*[,;]\s*.*$"""), "")
+                .trim()
+            return cleaned.ifEmpty { raw.trim() }
+        }
     }
 
     private val appContext = context.applicationContext
@@ -90,6 +104,13 @@ class SafLibraryScanner(
 
     private val _progress = MutableStateFlow(LibraryScanProgress())
     val progress: StateFlow<LibraryScanProgress> = _progress.asStateFlow()
+
+    fun clearError() {
+        val current = _progress.value
+        if (current.errorMessage != null) {
+            _progress.value = current.copy(errorMessage = null)
+        }
+    }
 
     /**
      * Re-scans all previously persisted SAF library folders to refresh tags such as
@@ -99,25 +120,64 @@ class SafLibraryScanner(
     suspend fun rescanAllFolders(): Int = withContext(Dispatchers.IO) {
         val folders = libraryDao.getAllFoldersOnce()
         var total = 0
+        var totalScanned = 0
+        var totalFailed = 0
+        val errors = mutableListOf<String>()
+
         for (folder in folders) {
             val treeUri = Uri.parse(folder.treeUri)
-            val rootDoc = runCatching { DocumentFile.fromTreeUri(appContext, treeUri) }.getOrNull()
-            if (rootDoc == null || !rootDoc.exists()) {
-                libraryDao.deleteFolder(folder.id)
+            val rootResult = runCatching { DocumentFile.fromTreeUri(appContext, treeUri) }
+            val rootDoc = rootResult.getOrNull()
+            if (rootResult.isFailure) {
+                val err = rootResult.exceptionOrNull()
+                errors += "${folder.displayName}: ${err?.message ?: err?.javaClass?.simpleName ?: "Permission denied"}"
                 continue
             }
-            runCatching {
+            if (rootDoc == null || !rootDoc.exists()) {
+                libraryDao.deleteFolder(folder.id)
+                errors += "${folder.displayName}: Folder no longer exists"
+                continue
+            }
+            try {
                 total += scanTreeUri(treeUri)
+                val last = _progress.value
+                totalScanned += last.filesScanned
+                totalFailed += last.failedFiles
+                last.errorMessage?.takeIf { it.isNotBlank() }?.let { errors += "${folder.displayName}: $it" }
+            } catch (t: Throwable) {
+                errors += "${folder.displayName}: ${t.message ?: t.javaClass.simpleName}"
             }
         }
-        pruneDeletedTracks(seenUris = emptySet())
-        ArtworkCacheEvictor.evictToLimit(artCacheDir)
+        runCatching { pruneDeletedTracks(seenUris = emptySet()) }
+            .onFailure { err -> errors += "Cleanup failed: ${err.message ?: err.javaClass.simpleName}" }
+        runCatching { ArtworkCacheEvictor.evictToLimit(artCacheDir) }
+
+        _progress.value = LibraryScanProgress(
+            isScanning = false,
+            currentDirectory = _progress.value.currentDirectory,
+            filesScanned = totalScanned,
+            tracksIndexed = total,
+            failedFiles = totalFailed,
+            errorMessage = errors.takeIf { it.isNotEmpty() }?.joinToString("; "),
+        )
         total
     }
 
     suspend fun scanTreeUri(treeUri: Uri): Int = withContext(Dispatchers.IO) {
-        val rootDoc = DocumentFile.fromTreeUri(appContext, treeUri)
-            ?: return@withContext 0
+        val rootResult = runCatching { DocumentFile.fromTreeUri(appContext, treeUri) }
+        val rootDoc = rootResult.getOrNull()
+        if (rootResult.isFailure || rootDoc == null || !rootDoc.exists() || !rootDoc.canRead()) {
+            val err = rootResult.exceptionOrNull()
+            val message = err?.message
+                ?: err?.javaClass?.simpleName
+                ?: "Unable to read selected folder (check SAF permission)"
+            _progress.value = LibraryScanProgress(
+                isScanning = false,
+                currentDirectory = treeUri.lastPathSegment.orEmpty(),
+                errorMessage = message,
+            )
+            return@withContext 0
+        }
 
         val folderDisplayName = rootDoc.name?.takeIf { it.isNotBlank() } ?: treeUri.lastPathSegment ?: "Music"
         val folderId = stableId("folder:$treeUri")
@@ -139,6 +199,8 @@ class SafLibraryScanner(
             currentDirectory = folderDisplayName,
             filesScanned = 0,
             tracksIndexed = 0,
+            failedFiles = 0,
+            errorMessage = null,
         )
 
         // Preload existing rows so re-scans preserve user data & enriched artwork/tags
@@ -150,10 +212,22 @@ class SafLibraryScanner(
         val tracks = mutableListOf<TrackEntity>()
         val seenUris = HashSet<String>()
         var filesVisited = 0
+        var failedFiles = 0
+        var firstError: String? = null
+
+        fun recordError(detail: String) {
+            failedFiles++
+            if (firstError == null) {
+                firstError = detail
+            }
+        }
 
         fun walk(dir: DocumentFile, dirName: String) {
             _progress.value = _progress.value.copy(currentDirectory = dirName)
-            val children = dir.listFiles()
+            val children = runCatching { dir.listFiles() }.getOrElse { err ->
+                recordError("$dirName: ${err.message ?: err.javaClass.simpleName}")
+                return
+            }
             val folderArtUri = children
                 .firstOrNull { it.isFile && it.name?.lowercase() in FOLDER_ART_NAMES }
                 ?.uri
@@ -176,6 +250,7 @@ class SafLibraryScanner(
                         addedAtMs = now,
                         existingTrack = existingTracksByUri[child.uri.toString()],
                         existingAlbums = existingAlbumsById,
+                        onError = { errMsg -> recordError("$fileName: $errMsg") },
                     )
                     if (extracted != null) {
                         seenUris += child.uri.toString()
@@ -195,6 +270,8 @@ class SafLibraryScanner(
                         currentDirectory = dirName,
                         filesScanned = filesVisited,
                         tracksIndexed = tracks.size,
+                        failedFiles = failedFiles,
+                        errorMessage = firstError,
                     )
                 }
             }
@@ -238,17 +315,26 @@ class SafLibraryScanner(
                 ),
             )
 
+            val summaryError = if (failedFiles > 0) {
+                val sample = firstError?.let { " ($it)" }.orEmpty()
+                "Skipped $failedFiles unreadable file(s)$sample"
+            } else {
+                null
+            }
             _progress.value = LibraryScanProgress(
                 isScanning = false,
                 currentDirectory = folderDisplayName,
                 filesScanned = filesVisited,
                 tracksIndexed = tracks.size,
+                failedFiles = failedFiles,
+                errorMessage = summaryError,
             )
             tracks.size
         } catch (t: Throwable) {
             _progress.value = _progress.value.copy(
                 isScanning = false,
-                errorMessage = t.message ?: "Scan error",
+                failedFiles = failedFiles,
+                errorMessage = t.message ?: t.javaClass.simpleName,
             )
             0
         }
@@ -269,6 +355,7 @@ class SafLibraryScanner(
         addedAtMs: Long,
         existingTrack: TrackEntity?,
         existingAlbums: Map<String, AlbumEntity>,
+        onError: (String) -> Unit = {},
     ): ExtractedRecord? {
         val retriever = MediaMetadataRetriever()
         val extractor = MediaExtractor()
@@ -283,7 +370,8 @@ class SafLibraryScanner(
                 ?.trim()?.takeIf { it.isNotBlank() }
 
             val artistName = rawTrackArtist ?: rawAlbumArtist ?: "Unknown Artist"
-            val albumArtistName = rawAlbumArtist ?: artistName
+            val albumArtistName = rawAlbumArtist?.let { extractPrimaryArtist(it) }
+                ?: extractPrimaryArtist(artistName)
             val albumTitle = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
                 ?.trim()?.takeIf { it.isNotBlank() } ?: "Unknown Album"
             val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)
@@ -396,7 +484,8 @@ class SafLibraryScanner(
                     addedAtMs = existingTrack?.addedAtMs ?: addedAtMs,
                 ),
             )
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            onError(t.message ?: t.javaClass.simpleName)
             null
         } finally {
             runCatching { retriever.release() }

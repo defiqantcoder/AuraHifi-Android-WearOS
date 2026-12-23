@@ -3,6 +3,7 @@ package com.vibeplay.core.database
 import com.vibeplay.core.database.dao.LibraryDao
 import com.vibeplay.core.database.dao.PlayHistoryDao
 import com.vibeplay.core.database.entity.PlayHistoryEntity
+import com.vibeplay.core.model.AudioOutputDefaults
 import com.vibeplay.core.model.OutputTransportMode
 
 /**
@@ -63,7 +64,7 @@ class PlayHistoryRecorder(
                 timestampMs = nowWallMs,
                 durationPlayedMs = accumulatedMs,
                 completed = durationMs > 0L && accumulatedMs >= (durationMs * 9L / 10L),
-                outputDeviceName = outputDeviceName.ifBlank { "Phone Speaker" },
+                outputDeviceName = outputDeviceName.ifBlank { AudioOutputDefaults.PHONE_SPEAKER },
                 transportMode = transportMode.name,
             )
             recordedEntryId = playHistoryDao?.insert(entry)
@@ -80,26 +81,25 @@ class PlayHistoryRecorder(
         transportMode: OutputTransportMode,
         nowWallMs: Long = System.currentTimeMillis(),
     ) {
-        if (trackId == activeTrackId && recordedForCurrentSpin && recordedEntryId != null) {
-            playHistoryDao?.insert(
-                PlayHistoryEntity(
-                    id = recordedEntryId!!,
-                    trackId = trackId,
-                    timestampMs = nowWallMs,
-                    durationPlayedMs = maxOf(accumulatedMs, durationMs),
-                    completed = true,
-                    outputDeviceName = outputDeviceName.ifBlank { "Phone Speaker" },
-                    transportMode = transportMode.name,
-                ),
+        val resolvedDeviceName = outputDeviceName.ifBlank { AudioOutputDefaults.PHONE_SPEAKER }
+        val resolvedDurationMs = maxOf(accumulatedMs, durationMs)
+        val existingEntryId = recordedEntryId
+        if (trackId == activeTrackId && recordedForCurrentSpin && existingEntryId != null) {
+            playHistoryDao?.markCompleted(
+                entryId = existingEntryId,
+                timestampMs = nowWallMs,
+                durationPlayedMs = resolvedDurationMs,
+                outputDeviceName = resolvedDeviceName,
+                transportMode = transportMode.name,
             )
-        } else if (qualifiesAsPlay(maxOf(accumulatedMs, durationMs), durationMs)) {
-            playHistoryDao?.insert(
+        } else if (qualifiesAsPlay(resolvedDurationMs, durationMs)) {
+            playHistoryDao?.upsert(
                 PlayHistoryEntity(
                     trackId = trackId,
                     timestampMs = nowWallMs,
-                    durationPlayedMs = maxOf(accumulatedMs, durationMs),
+                    durationPlayedMs = resolvedDurationMs,
                     completed = true,
-                    outputDeviceName = outputDeviceName.ifBlank { "Phone Speaker" },
+                    outputDeviceName = resolvedDeviceName,
                     transportMode = transportMode.name,
                 ),
             )

@@ -7,7 +7,9 @@ import com.vibeplay.core.database.entity.PlayHistoryEntity
 import com.vibeplay.core.database.entity.PlaylistEntity
 import com.vibeplay.core.database.entity.PlaylistEntryEntity
 import com.vibeplay.core.database.entity.TrackEntity
+import com.vibeplay.core.model.AudioOutputDefaults
 import com.vibeplay.core.model.OutputTransportMode
+import com.vibeplay.core.model.Track
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -151,7 +153,7 @@ class WrappedRepository(
             "FiiO KA15" to OutputTransportMode.DIRECT_USB_BIT_PERFECT.name,
             "FiiO KA15" to OutputTransportMode.DSP_PROCESSED.name,
             "Pixel Buds Pro 2" to OutputTransportMode.RESAMPLED.name,
-            "Phone Speaker" to OutputTransportMode.FALLBACK_AAUDIO.name,
+            AudioOutputDefaults.PHONE_SPEAKER to OutputTransportMode.FALLBACK_AAUDIO.name,
         )
         val entries = buildList {
             for (dayOffset in 0 until 14) {
@@ -245,7 +247,7 @@ class WrappedRepository(
                 -> dspOrResampledPlays++
             }
 
-            val devName = event.outputDeviceName.ifBlank { "Phone Speaker" }
+            val devName = event.outputDeviceName.ifBlank { AudioOutputDefaults.PHONE_SPEAKER }
             deviceCounts[devName] = (deviceCounts[devName] ?: 0) + 1
 
             val zdt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(event.timestampMs), zoneId)
@@ -349,13 +351,15 @@ class WrappedRepository(
         return best
     }
 
-    private fun isLosslessTrack(track: TrackEntity): Boolean {
-        val codec = track.codec?.uppercase().orEmpty()
-        return codec in LOSSLESS_CODECS || track.isDsd
-    }
+    private fun isLosslessTrack(track: TrackEntity): Boolean =
+        Track.isLosslessFormat(codec = track.codec, isDsd = track.isDsd)
 
     private fun isHiResTrack(track: TrackEntity): Boolean =
-        track.isDsd || (track.bitDepth ?: 0) >= 24 || (track.sampleRateHz ?: 0) >= 88_200
+        Track.isHiResFormat(
+            bitDepth = track.bitDepth,
+            sampleRateHz = track.sampleRateHz,
+            isDsd = track.isDsd,
+        )
 
     private fun buildKeyLabel(track: TrackEntity): String? {
         val key = track.musicalKey?.takeIf { it.isNotBlank() } ?: return null
@@ -365,6 +369,5 @@ class WrappedRepository(
 
     companion object {
         private const val DAY_MS = 86_400_000L
-        private val LOSSLESS_CODECS = setOf("FLAC", "ALAC", "WAV", "AIFF", "DSD", "DSF", "DFF")
     }
 }
