@@ -564,11 +564,8 @@ class MetadataAndLyricsEnricher(
         userAgent: String,
         allowedAddonIds: Set<String> = lyricsArtAddonIds,
     ): ByteArray? {
-        var currentUrl = startUrl
+        var currentUrl = validateOutboundUrl(startUrl, addonRegistry, allowedAddonIds) ?: return null
         for (hop in 0 until 6) {
-            if (!addonRegistry.isUrlAllowed(currentUrl, allowedAddonIds)) {
-                return null
-            }
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection)
             conn.requestMethod = "GET"
             conn.instanceFollowRedirects = false
@@ -583,13 +580,12 @@ class MetadataAndLyricsEnricher(
                 }
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     val loc = conn.getHeaderField("Location") ?: return null
-                    val nextUrl = URL(URL(currentUrl), loc).toString()
-                    // Upgrade cleartext http -> https on redirect targets so allowedHosts HTTPS check applies uniformly
-                    currentUrl = if (nextUrl.startsWith("http://", ignoreCase = true)) {
-                        "https://" + nextUrl.substring(7)
-                    } else {
-                        nextUrl
-                    }
+                    currentUrl = resolveAndValidateRedirect(
+                        currentUrl = currentUrl,
+                        locationHeader = loc,
+                        addonRegistry = addonRegistry,
+                        allowedAddonIds = allowedAddonIds,
+                    ) ?: return null
                     continue
                 }
                 return null
@@ -612,11 +608,9 @@ class MetadataAndLyricsEnricher(
         allowedAddonIds: Set<String>,
         extraHeaders: Map<String, String> = emptyMap(),
     ): Pair<Int, String>? = runCatching {
-        var currentUrl = urlStr
+        var currentUrl = validateOutboundUrl(urlStr, addonRegistry, allowedAddonIds)
+            ?: return@runCatching null
         for (hop in 0 until 4) {
-            if (!addonRegistry.isUrlAllowed(currentUrl, allowedAddonIds)) {
-                return@runCatching null
-            }
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection)
             conn.requestMethod = "GET"
             conn.instanceFollowRedirects = false
@@ -629,7 +623,12 @@ class MetadataAndLyricsEnricher(
                 val code = conn.responseCode
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     val loc = conn.getHeaderField("Location") ?: return@runCatching null
-                    currentUrl = URL(URL(currentUrl), loc).toString()
+                    currentUrl = resolveAndValidateRedirect(
+                        currentUrl = currentUrl,
+                        locationHeader = loc,
+                        addonRegistry = addonRegistry,
+                        allowedAddonIds = allowedAddonIds,
+                    ) ?: return@runCatching null
                     continue
                 }
                 val stream = if (code in 200..299) conn.inputStream else conn.errorStream
@@ -661,4 +660,44 @@ class MetadataAndLyricsEnricher(
         raw.replace(Regex("""[+\-&|!(){}\[\]^"~*?:\\/]"""), " ").trim()
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    companion object {
+        /**
+         * Rejects cleartext `http://` (and any non-`https://` scheme) BEFORE checking
+         * [AddonRegistry.isUrlAllowed] so outbound requests never downgrade or bypass TLS.
+         */
+        internal fun validateOutboundUrl(
+            urlStr: String,
+            addonRegistry: AddonRegistry,
+            allowedAddonIds: Set<String>,
+        ): String? {
+            val trimmed = urlStr.trim()
+            if (trimmed.startsWith("http://", ignoreCase = true) ||
+                !trimmed.startsWith("https://", ignoreCase = true)
+            ) {
+                return null
+            }
+            return trimmed.takeIf { addonRegistry.isUrlAllowed(it, allowedAddonIds) }
+        }
+
+        /**
+         * Resolves an HTTP redirect `Location` against [currentUrl], explicitly rejects any
+         * cleartext `http://` (or non-HTTPS) redirect target before allowlist checks, and then
+         * enforces [AddonRegistry.isUrlAllowed].
+         */
+        internal fun resolveAndValidateRedirect(
+            currentUrl: String,
+            locationHeader: String,
+            addonRegistry: AddonRegistry,
+            allowedAddonIds: Set<String>,
+        ): String? {
+            val rawLoc = locationHeader.trim()
+            if (rawLoc.isEmpty() || rawLoc.startsWith("http://", ignoreCase = true)) {
+                return null
+            }
+            val resolved = runCatching { URL(URL(currentUrl), rawLoc).toString() }.getOrNull()
+                ?: return null
+            return validateOutboundUrl(resolved, addonRegistry, allowedAddonIds)
+        }
+    }
 }

@@ -267,6 +267,7 @@ fun SettingsScreen(
 
         // Local AI (PocketPal / OpenAI-Compatible) Card
         item {
+            val savedStatusText = stringResource(R.string.status_local_ai_saved)
             var localEnabled by remember(localAiConfig.enabled) { mutableStateOf(localAiConfig.enabled) }
             var endpointDraft by remember(localAiConfig.baseUrl) { mutableStateOf(localAiConfig.baseUrl) }
             var modelDraft by remember(localAiConfig.modelOverride) { mutableStateOf(localAiConfig.modelOverride) }
@@ -361,7 +362,7 @@ fun SettingsScreen(
                                     modelOverride = modelDraft.trim(),
                                 ),
                             )
-                            localTestResult = ApiKeyTestResult(true, "Saved")
+                            localTestResult = ApiKeyTestResult(true, savedStatusText)
                         },
                     ) {
                         Text(stringResource(R.string.action_save), color = colors.signalAmber)

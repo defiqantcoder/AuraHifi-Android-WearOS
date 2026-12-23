@@ -166,6 +166,7 @@
     <string name="settings_local_ai_model_label">Model Override (optional)</string>
     <string name="settings_local_ai_model_hint">Leave blank for server default</string>
     <string name="action_test_connection">Test Connection</string>
+    <string name="status_local_ai_saved">Saved</string>
     <string name="smart_rules_heading">ACOUSTIC RULE BUILDER</string>
     <string name="smart_min_bpm_format">MIN BPM: %1$d</string>
     <string name="smart_max_bpm_format">MAX BPM: %1$d</string>

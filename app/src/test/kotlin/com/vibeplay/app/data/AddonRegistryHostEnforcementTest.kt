@@ -1,6 +1,8 @@
 package com.vibeplay.app.data
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -44,5 +46,54 @@ class AddonRegistryHostEnforcementTest {
 
         // Offline DSP addons have zero allowed network hosts
         assertFalse(registry.isUrlAllowed("https://musicbrainz.org/ws/2/release/", setOf(AddonRegistry.ID_PEQ)))
+    }
+
+    @Test
+    fun enricherRedirectValidation_rejectsCleartextHttpAndUnlistedHosts() {
+        // Reject cleartext http:// redirect even when target host is on the allowlist
+        assertNull(
+            MetadataAndLyricsEnricher.resolveAndValidateRedirect(
+                currentUrl = "https://coverartarchive.org/release/abc/front-500",
+                locationHeader = "http://ia801408.us.archive.org/12/items/mbid-abc/cover.jpg",
+                addonRegistry = registry,
+                allowedAddonIds = lyricsAddon,
+            ),
+        )
+        assertNull(
+            MetadataAndLyricsEnricher.resolveAndValidateRedirect(
+                currentUrl = "https://musicbrainz.org/ws/2/release/",
+                locationHeader = "http://musicbrainz.org/ws/2/release/?fmt=json",
+                addonRegistry = registry,
+                allowedAddonIds = metadataAddon,
+            ),
+        )
+        // Reject HTTPS redirect to unlisted host
+        assertNull(
+            MetadataAndLyricsEnricher.resolveAndValidateRedirect(
+                currentUrl = "https://coverartarchive.org/release/abc/front-500",
+                locationHeader = "https://untrusted.example.com/cover.jpg",
+                addonRegistry = registry,
+                allowedAddonIds = lyricsAddon,
+            ),
+        )
+        // Allow HTTPS redirect to approved subdomain and relative paths on HTTPS origin
+        assertEquals(
+            "https://ia801408.us.archive.org/12/items/mbid-abc/cover.jpg",
+            MetadataAndLyricsEnricher.resolveAndValidateRedirect(
+                currentUrl = "https://coverartarchive.org/release/abc/front-500",
+                locationHeader = "https://ia801408.us.archive.org/12/items/mbid-abc/cover.jpg",
+                addonRegistry = registry,
+                allowedAddonIds = lyricsAddon,
+            ),
+        )
+        assertEquals(
+            "https://coverartarchive.org/release/abc/front-250",
+            MetadataAndLyricsEnricher.resolveAndValidateRedirect(
+                currentUrl = "https://coverartarchive.org/release/abc/front-500",
+                locationHeader = "/release/abc/front-250",
+                addonRegistry = registry,
+                allowedAddonIds = lyricsAddon,
+            ),
+        )
     }
 }
