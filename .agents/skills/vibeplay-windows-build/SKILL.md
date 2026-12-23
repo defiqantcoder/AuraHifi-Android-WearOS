@@ -44,3 +44,12 @@ $env:ANDROID_SDK_ROOT = "$env:LOCALAPPDATA\Android\Sdk"
 Expected outputs on success:
 - `app/build/outputs/apk/debug/app-debug.apk`
 - `wear/build/outputs/apk/debug/wear-debug.apk`
+
+## 4. 16 KB Release Alignment (`zipalign`)
+
+On Android build-tools 36.0.0, `zipalign -f -p -P 16 4` fails (`'-P <pagesize_kb>' and '-p' cannot be used in combination`). Use `-P 16` without `-p`:
+
+```powershell
+& "$env:ANDROID_HOME\build-tools\36.0.0\zipalign.exe" -f -P 16 4 <in.apk> <out.apk>
+& "$env:ANDROID_HOME\build-tools\36.0.0\zipalign.exe" -c -P 16 4 <out.apk>
+```
