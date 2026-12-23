@@ -314,6 +314,7 @@ fun NowPlayingScreen(
                             modifier = Modifier
                                 .weight(1f)
                                 .aspectRatio(1f),
+                            fallbackTrackUri = track?.uri,
                         )
 
                         if (showVisualizer) {

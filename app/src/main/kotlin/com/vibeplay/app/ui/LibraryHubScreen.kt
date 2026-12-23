@@ -594,6 +594,7 @@ fun LibraryHubScreen(
                                                 !it.artUri.isNullOrBlank()
                                             }?.artUri,
                                             size = 48.dp,
+                                            fallbackTrackUri = tracksByAlbumId[album.id]?.firstOrNull()?.uri,
                                         )
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
@@ -1198,7 +1199,7 @@ private fun TrackRowCard(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ArtworkThumbnail(artUri = track.artUri, size = 40.dp)
+            ArtworkThumbnail(artUri = track.artUri, size = 40.dp, fallbackTrackUri = track.uri)
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = track.title,

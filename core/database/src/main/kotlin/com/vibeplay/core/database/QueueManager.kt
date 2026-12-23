@@ -141,6 +141,23 @@ class QueueManager(
         return cur.trackIds[index]
     }
 
+    /**
+     * Syncs [currentIndex] to [trackId] after ExoPlayer completes an automatic gapless transition
+     * without clearing/rebuilding the queue table.
+     */
+    suspend fun syncToTrackId(trackId: String): Int? {
+        val cur = _state.value
+        if (cur.trackIds.isEmpty()) return null
+        val targetIdx = when {
+            cur.currentIndex + 1 in cur.trackIds.indices && cur.trackIds[cur.currentIndex + 1] == trackId ->
+                cur.currentIndex + 1
+            else -> cur.trackIds.indexOf(trackId).takeIf { it >= 0 } ?: return null
+        }
+        _state.value = cur.copy(currentIndex = targetIdx, savedPositionMs = 0L)
+        persistSnapshotOnly()
+        return targetIdx
+    }
+
     suspend fun advanceNext(): String? {
         val cur = _state.value
         if (cur.trackIds.isEmpty()) return null

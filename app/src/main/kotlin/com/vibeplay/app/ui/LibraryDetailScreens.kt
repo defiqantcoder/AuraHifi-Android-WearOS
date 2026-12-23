@@ -132,6 +132,7 @@ fun ArtworkThumbnail(
     size: Dp,
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 4.dp,
+    fallbackTrackUri: String? = null,
 ) {
     val context = LocalContext.current
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -139,26 +140,54 @@ fun ArtworkThumbnail(
     val targetPx = remember(size, density) {
         with(density) { size.roundToPx() }.coerceIn(96, 512)
     }
-    val cacheKey = if (artUri.isNullOrBlank()) null else "$artUri@$targetPx"
+    val effectiveKey = when {
+        !artUri.isNullOrBlank() -> artUri
+        !fallbackTrackUri.isNullOrBlank() -> "embedded:$fallbackTrackUri"
+        else -> null
+    }
+    val cacheKey = effectiveKey?.let { "$it@$targetPx" }
     var bitmap by remember(cacheKey) { mutableStateOf(cacheKey?.let { ArtBitmapCache.get(it)?.asImageBitmap() }) }
 
-    LaunchedEffect(cacheKey) {
-        if (artUri.isNullOrBlank() || cacheKey == null || bitmap != null) return@LaunchedEffect
+    LaunchedEffect(cacheKey, artUri, fallbackTrackUri) {
+        if (cacheKey == null || bitmap != null) return@LaunchedEffect
         val decoded: Bitmap? = withContext(Dispatchers.IO) {
             try {
-                val bytes: ByteArray? = if (artUri.startsWith("http://") || artUri.startsWith("https://")) {
-                    val conn = java.net.URL(artUri).openConnection() as java.net.HttpURLConnection
-                    conn.instanceFollowRedirects = true
-                    conn.connectTimeout = 6_000
-                    conn.readTimeout = 6_000
-                    try {
-                        if (conn.responseCode in 200..299) conn.inputStream.use { it.readBytes() } else null
-                    } finally {
-                        conn.disconnect()
+                var bytes: ByteArray? = null
+                if (!artUri.isNullOrBlank()) {
+                    bytes = when {
+                        artUri.startsWith("http://") || artUri.startsWith("https://") -> {
+                            val conn = java.net.URL(artUri).openConnection() as java.net.HttpURLConnection
+                            conn.instanceFollowRedirects = true
+                            conn.connectTimeout = 6_000
+                            conn.readTimeout = 6_000
+                            try {
+                                if (conn.responseCode in 200..299) conn.inputStream.use { it.readBytes() } else null
+                            } finally {
+                                conn.disconnect()
+                            }
+                        }
+                        artUri.startsWith("file://") -> {
+                            val path = Uri.parse(artUri).path
+                            val file = path?.let { java.io.File(it) }
+                            if (file != null && file.exists() && file.length() > 0L) file.readBytes() else null
+                        }
+                        else -> {
+                            val uri = Uri.parse(artUri)
+                            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        }
                     }
-                } else {
-                    val uri = Uri.parse(artUri)
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }
+                // Fallback to embedded cover art directly from the audio track URI when cached art is missing/evicted.
+                if ((bytes == null || bytes.isEmpty()) && !fallbackTrackUri.isNullOrBlank()) {
+                    val retriever = android.media.MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(context, Uri.parse(fallbackTrackUri))
+                        bytes = retriever.embeddedPicture
+                    } catch (_: Throwable) {
+                        bytes = null
+                    } finally {
+                        runCatching { retriever.release() }
+                    }
                 }
                 if (bytes == null || bytes.isEmpty()) return@withContext null
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -310,7 +339,12 @@ fun AlbumDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ArtworkThumbnail(artUri = artUri, size = 104.dp, cornerRadius = 4.dp)
+                        ArtworkThumbnail(
+                            artUri = artUri,
+                            size = 104.dp,
+                            cornerRadius = 4.dp,
+                            fallbackTrackUri = orderedTracks.firstOrNull()?.uri,
+                        )
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -601,6 +635,7 @@ fun ArtistDetailScreen(
                                         artUri = album.artUri ?: fallbackArt,
                                         size = 120.dp,
                                         modifier = Modifier.fillMaxWidth().aspectRatio(1f),
+                                        fallbackTrackUri = artistTracks.firstOrNull { it.albumId == album.id }?.uri,
                                     )
                                     Text(
                                         text = album.title,
@@ -874,7 +909,7 @@ fun TrackActionSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(bottom = 8.dp),
             ) {
-                ArtworkThumbnail(artUri = track.artUri, size = 48.dp)
+                ArtworkThumbnail(artUri = track.artUri, size = 48.dp, fallbackTrackUri = track.uri)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = track.title,

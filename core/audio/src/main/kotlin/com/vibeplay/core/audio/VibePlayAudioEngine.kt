@@ -293,6 +293,7 @@ class VibePlayAudioEngine(
     context: Context,
     val dacMonitor: AndroidDacMonitor = AndroidDacMonitor(context),
     private val onTrackCompleted: (trackId: String) -> Unit = {},
+    private val onGaplessTransition: (completedTrackId: String, nextTrackId: String) -> Unit = { _, _ -> },
     private val onPlaybackTick: (trackId: String, positionMs: Long, durationMs: Long, isPlaying: Boolean) -> Unit = { _, _, _, _ -> },
 ) : AudioEngine {
 
@@ -412,6 +413,24 @@ class VibePlayAudioEngine(
                     observedFormatSampleRateHz = null
                     observedFormatBitDepth = null
                     completedTrackIdDispatched = null
+
+                    val next = pendingNextTrack
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO &&
+                        mediaItem != null &&
+                        next != null &&
+                        mediaItem.mediaId == next.id
+                    ) {
+                        val completedId = currentTrack?.id
+                        currentTrack = next
+                        pendingNextTrack = null
+                        reconcileHardwareRouting()
+                        refreshSignalPath()
+                        if (completedId != null) {
+                            onGaplessTransition(completedId, next.id)
+                        }
+                        return
+                    }
+
                     reconcileHardwareRouting()
                     refreshSignalPath()
                 }
@@ -493,7 +512,10 @@ class VibePlayAudioEngine(
     }
 
     fun setShuffleEnabled(enabled: Boolean) {
-        player.shuffleModeEnabled = enabled
+        // QueueManager owns shuffled queue order. Keeping ExoPlayer's internal shuffle disabled
+        // prevents ExoPlayer from reshuffling the 2-item [currentTrack, pendingNextTrack] window
+        // and repeating the same song over and over.
+        player.shuffleModeEnabled = false
     }
 
     fun setHardwareVolumeDb(attenuationDb: Float): Boolean {
@@ -513,6 +535,7 @@ class VibePlayAudioEngine(
         stopCrossfadeOverlap()
 
         currentTrack = track
+        pendingNextTrack = null
         observedFormatSampleRateHz = null
         observedFormatBitDepth = null
         reconcileHardwareRouting()
@@ -545,6 +568,7 @@ class VibePlayAudioEngine(
 
     override suspend fun load(trackId: String, uri: String, autoPlay: Boolean) {
         completedTrackIdDispatched = null
+        pendingNextTrack = null
         stopCrossfadeOverlap()
         if (currentTrack?.id != trackId) {
             currentTrack = Track(
@@ -577,6 +601,10 @@ class VibePlayAudioEngine(
      * and caches it for dual-track overlap crossfading when bit-perfect lock is inactive.
      */
     fun prepareGaplessNext(nextTrack: Track) {
+        // Keep ExoPlayer's window trimmed to [currentTrack, nextTrack] after a gapless auto-advance.
+        if (player.currentMediaItemIndex > 0) {
+            player.removeMediaItems(0, player.currentMediaItemIndex)
+        }
         pendingNextTrack = nextTrack
         val item = MediaItem.Builder()
             .setMediaId(nextTrack.id)

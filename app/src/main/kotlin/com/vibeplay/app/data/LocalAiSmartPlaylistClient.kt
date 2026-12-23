@@ -6,6 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -172,6 +173,43 @@ Return ONLY the JSON object with no explanation.
         return stripped.substring(start, end + 1)
     }
 
+    /**
+     * Extracts a concise human-readable error message from OpenAI-compatible / llama.cpp error JSON
+     * (e.g. `{"error":{"message":"Loading model","code":"no_model"}}`).
+     */
+    internal fun extractErrorDetail(rawBody: String): String? {
+        val trimmed = rawBody.trim()
+        if (trimmed.isEmpty()) return null
+        val parsed = runCatching {
+            val root = json.parseToJsonElement(trimmed).jsonObject
+            val errEl = root["error"]
+            when {
+                errEl != null -> {
+                    runCatching {
+                        val obj = errEl.jsonObject
+                        val msg = obj["message"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val code = obj["code"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        when {
+                            msg.isNotEmpty() && code.isNotEmpty() && !msg.contains(code, ignoreCase = true) ->
+                                "$msg ($code)"
+                            msg.isNotEmpty() -> msg
+                            code.isNotEmpty() -> code
+                            else -> null
+                        }
+                    }.getOrNull() ?: runCatching {
+                        errEl.jsonPrimitive.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    }.getOrNull()
+                }
+                else -> root["message"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            }
+        }.getOrNull()
+        val detail = parsed ?: trimmed.replace(Regex("\\s+"), " ")
+        return detail.take(140).ifEmpty { null }
+    }
+
+    internal fun isTransientLoading503(code: Int, detail: String?): Boolean =
+        code == 503 && detail?.contains("loading", ignoreCase = true) == true
+
     suspend fun testConnection(
         baseUrl: String,
         modelOverride: String = "",
@@ -183,6 +221,7 @@ Return ONLY the JSON object with no explanation.
                 "Cleartext HTTP is only allowed for 127.0.0.1 / localhost (use HTTPS for remote hosts)",
             )
         }
+        var discoveredModel: String? = null
         val modelsAttempt = runCatching {
             val conn = (URL(modelsUrl).openConnection() as HttpURLConnection)
             conn.requestMethod = "GET"
@@ -202,33 +241,36 @@ Return ONLY the JSON object with no explanation.
 
         modelsAttempt.onSuccess { (code, body) ->
             if (code in 200..299) {
-                val firstModel = runCatching {
+                discoveredModel = runCatching {
                     json.parseToJsonElement(body).jsonObject["data"]
                         ?.jsonArray?.firstOrNull()
                         ?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull
                 }.getOrNull()
-                val label = firstModel ?: modelOverride.ifBlank { "OpenAI-compatible server" }
-                return@withContext ApiKeyTestResult(true, "Connected · $label")
             }
         }
 
-        // Fallback probe directly against /v1/chat/completions for minimal local servers
+        // Probe /v1/chat/completions to confirm a model is actually loaded and ready for inference.
+        // PocketPal AI / llama.cpp return HTTP 200 on /v1/models even when no model is loaded (503 no_model).
         val chatUrl = resolveChatCompletionsUrl(baseUrl)
-        val model = modelOverride.trim().ifEmpty { "local-model" }
+        val model = modelOverride.trim().ifEmpty { discoveredModel?.ifBlank { null } ?: "local-model" }
+        val label = discoveredModel ?: modelOverride.ifBlank { "OpenAI-compatible server" }
         runCatching {
             val payload = buildJsonObject {
                 put("model", model)
-                put("max_tokens", 8)
+                put("max_tokens", 1)
                 put("temperature", 0.0)
                 putJsonArray("messages") {
-                    add(buildJsonObject { put("role", "user"); put("content", "Reply OK") })
+                    add(buildJsonObject { put("role", "user"); put("content", "Hi") })
                 }
             }.toString()
-            val (code, _) = postJson(chatUrl, payload, TEST_TIMEOUT_MS, TEST_TIMEOUT_MS)
+            val (code, body) = postJson(chatUrl, payload, TEST_TIMEOUT_MS, TEST_TIMEOUT_MS)
             if (code in 200..299) {
-                ApiKeyTestResult(true, "Connected · $model")
+                ApiKeyTestResult(true, "Connected · $label")
             } else {
-                ApiKeyTestResult(false, "Local server HTTP $code")
+                val detail = extractErrorDetail(body)
+                val suffix = if (detail != null) ": $detail" else ""
+                val hint = if (code == 503) " (ensure a model is loaded & disable Auto Offload)" else ""
+                ApiKeyTestResult(false, "Local server HTTP $code$suffix$hint")
             }
         }.getOrElse { err ->
             ApiKeyTestResult(false, "Unreachable (${err.javaClass.simpleName})")
@@ -273,8 +315,17 @@ Return ONLY the JSON object with no explanation.
                 code = retry.first
                 body = retry.second
             }
+            // Retry once after a short wait if the server reports the model is still loading (HTTP 503).
+            if (isTransientLoading503(code, extractErrorDetail(body))) {
+                delay(2_000L)
+                val retry = postJson(endpoint, buildPayload(includeResponseFormat = true), CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS)
+                code = retry.first
+                body = retry.second
+            }
             if (code !in 200..299) {
-                return@withContext LocalAiParseResult.Failure("Local AI HTTP $code")
+                val detail = extractErrorDetail(body)
+                val message = if (detail != null) "Local AI HTTP $code: $detail" else "Local AI HTTP $code"
+                return@withContext LocalAiParseResult.Failure(message)
             }
 
             val root = json.parseToJsonElement(body).jsonObject

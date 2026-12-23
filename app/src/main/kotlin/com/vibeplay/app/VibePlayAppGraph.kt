@@ -94,6 +94,9 @@ class VibePlayAppGraph private constructor(context: Context) {
         onTrackCompleted = { trackId ->
             handleTrackCompleted(trackId)
         },
+        onGaplessTransition = { completedTrackId, nextTrackId ->
+            handleGaplessTransition(completedTrackId, nextTrackId)
+        },
         onPlaybackTick = { trackId, positionMs, durationMs, isPlaying ->
             handlePlaybackTick(trackId, positionMs, durationMs, isPlaying)
         },
@@ -208,6 +211,41 @@ class VibePlayAppGraph private constructor(context: Context) {
                     this@VibePlayAppGraph,
                 )
             }
+        }
+    }
+
+    private fun handleGaplessTransition(completedTrackId: String, nextTrackId: String) {
+        val signalPath = engineRef?.signalPath?.value
+        val outputName = signalPath?.outputDeviceName
+            ?: dacMonitor.activeDevice.value?.name
+            ?: ""
+        val transportMode = signalPath?.transportMode ?: OutputTransportMode.FALLBACK_AAUDIO
+        val durationMs = engineRef?.durationMs?.value ?: 0L
+
+        ioScope.launch {
+            historyMutex.withLock {
+                playHistoryRecorder.onTrackCompleted(
+                    trackId = completedTrackId,
+                    durationMs = durationMs,
+                    outputDeviceName = outputName,
+                    transportMode = transportMode,
+                )
+            }
+            val sleepStopped = withContext(Dispatchers.Main.immediate) {
+                sleepTimerController.notifyTrackEnded()
+            }
+            if (sleepStopped) {
+                withContext(Dispatchers.Main.immediate) {
+                    engineRef?.pause()
+                }
+                return@launch
+            }
+            queueManager.syncToTrackId(nextTrackId)
+            prepareNextTrackForGapless()
+            com.vibeplay.app.service.PhoneWearSyncService.publishPlaybackState(
+                appContext,
+                this@VibePlayAppGraph,
+            )
         }
     }
 

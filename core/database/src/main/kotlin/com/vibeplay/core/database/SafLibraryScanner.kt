@@ -431,8 +431,8 @@ class SafLibraryScanner(
 
             // Cache embedded cover art or fall back to folder art, then any previously cached/enriched art
             val freshArt = cacheEmbeddedArtwork(albumId, retriever.embeddedPicture) ?: folderArtUri
-            val preservedArt = existingTrack?.artUri?.takeIf { it.isNotBlank() }
-                ?: existingAlbums[albumId]?.artUri?.takeIf { it.isNotBlank() }
+            val preservedArt = existingTrack?.artUri?.takeIf { isArtworkReadable(it) }
+                ?: existingAlbums[albumId]?.artUri?.takeIf { isArtworkReadable(it) }
             val artUri = freshArt ?: preservedArt
 
             ExtractedRecord(
@@ -517,6 +517,20 @@ class SafLibraryScanner(
             DocumentFile.fromSingleUri(appContext, uri)?.exists() == true
         }
     }.getOrDefault(false)
+
+    private fun isArtworkReadable(artUri: String?): Boolean {
+        if (artUri.isNullOrBlank()) return false
+        if (artUri.startsWith("http://") || artUri.startsWith("https://")) return true
+        return runCatching {
+            val uri = Uri.parse(artUri)
+            if (uri.scheme == "file") {
+                val f = uri.path?.let { File(it) }
+                f != null && f.exists() && f.length() > 128L
+            } else {
+                appContext.contentResolver.openInputStream(uri)?.use { it.read() != -1 } == true
+            }
+        }.getOrDefault(false)
+    }
 
     private fun cacheEmbeddedArtwork(albumId: String, pictureBytes: ByteArray?): String? {
         if (pictureBytes == null || pictureBytes.isEmpty()) return null
