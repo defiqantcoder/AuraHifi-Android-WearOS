@@ -44,6 +44,12 @@ updates:
         versions: [">= 2025.0.0"]
       - dependency-name: "org.jetbrains.kotlin*"
         versions: [">= 2.1.0"]
+      - dependency-name: "com.google.devtools.ksp*"
+        versions: [">= 2.1.0"]
+      - dependency-name: "org.jetbrains.kotlinx:kotlinx-coroutines*"
+        versions: [">= 1.10.0"]
+      - dependency-name: "org.jetbrains.kotlinx:kotlinx-serialization*"
+        versions: [">= 1.8.0"]
     groups:
       androidx-compose:
         patterns:
