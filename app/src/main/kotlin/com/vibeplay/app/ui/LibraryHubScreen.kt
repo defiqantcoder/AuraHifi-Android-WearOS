@@ -111,6 +111,7 @@ fun LibraryHubScreen(
     onOpenGenre: (String) -> Unit,
     onOpenPlaylist: (PlaylistEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
+    onOpenAlbumMenu: ((AlbumEntity) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -420,6 +421,16 @@ fun LibraryHubScreen(
                                         style = mono.monoSm,
                                         color = colors.onSurfaceVariant,
                                     )
+                                    if (onOpenAlbumMenu != null) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.MoreVert,
+                                            contentDescription = stringResource(R.string.cd_album_options),
+                                            tint = colors.onSurfaceVariant,
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clickable { onOpenAlbumMenu(album) },
+                                        )
+                                    }
                                 }
                             }
                         }

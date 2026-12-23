@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.Favorite
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lyrics
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
@@ -93,6 +94,7 @@ fun NowPlayingScreen(
     plainLyricsText: String? = null,
     onImportLocalLyrics: () -> Unit = {},
     onFetchLyricsOnline: () -> Unit = {},
+    onViewMetadata: (() -> Unit)? = null,
     onClose: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onPrevious: () -> Unit,
@@ -506,6 +508,14 @@ fun NowPlayingScreen(
                     active = sleepTimerPreset != SleepTimerPreset.OFF,
                     onClick = { showSleepSheet = true },
                 )
+                if (onViewMetadata != null && track != null) {
+                    UtilityAction(
+                        icon = Icons.Outlined.Info,
+                        label = stringResource(R.string.action_metadata_short),
+                        active = false,
+                        onClick = onViewMetadata,
+                    )
+                }
             }
         }
     }

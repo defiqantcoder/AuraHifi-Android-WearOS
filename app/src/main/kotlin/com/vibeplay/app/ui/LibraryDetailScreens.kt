@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -191,6 +193,7 @@ fun AlbumDetailScreen(
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
     onEnrichAlbum: (() -> Unit)? = null,
+    onViewAlbumMetadata: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -324,16 +327,34 @@ fun AlbumDetailScreen(
                 )
             }
 
-            if (onEnrichAlbum != null && orderedTracks.isNotEmpty()) {
+            if (onViewAlbumMetadata != null || onEnrichAlbum != null) {
                 item {
-                    OutlinedButton(
-                        onClick = onEnrichAlbum,
-                        shape = RoundedCornerShape(4.dp),
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_enrich_album))
+                        if (onViewAlbumMetadata != null) {
+                            OutlinedButton(
+                                onClick = onViewAlbumMetadata,
+                                shape = RoundedCornerShape(4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Outlined.Info, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_view_metadata), maxLines = 1)
+                            }
+                        }
+                        if (onEnrichAlbum != null && orderedTracks.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = onEnrichAlbum,
+                                shape = RoundedCornerShape(4.dp),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.action_enrich), maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
@@ -428,11 +449,13 @@ fun ArtistDetailScreen(
     currentTrackId: String?,
     onBack: () -> Unit,
     onOpenAlbum: (String) -> Unit,
+    onOpenAlbumMenu: ((AlbumEntity) -> Unit)? = null,
     onPlayTracks: (List<TrackEntity>, Int, Boolean) -> Unit,
     onQueueTracks: (List<TrackEntity>) -> Unit,
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
     onEnrichAlbum: (() -> Unit)? = null,
+    onViewAlbumMetadata: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -547,12 +570,28 @@ fun ArtistDetailScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    Text(
-                                        text = album.year?.toString()
-                                            ?: stringResource(R.string.count_tracks_format, album.trackCount),
-                                        style = mono.monoSm,
-                                        color = colors.onSurfaceVariant,
-                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = album.year?.toString()
+                                                ?: stringResource(R.string.count_tracks_format, album.trackCount),
+                                            style = mono.monoSm,
+                                            color = colors.onSurfaceVariant,
+                                        )
+                                        if (onOpenAlbumMenu != null) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.MoreVert,
+                                                contentDescription = stringResource(R.string.cd_album_options),
+                                                tint = colors.onSurfaceVariant,
+                                                modifier = Modifier
+                                                    .size(18.dp)
+                                                    .clickable { onOpenAlbumMenu(album) },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -601,6 +640,7 @@ fun TrackCollectionDetailScreen(
     onToggleFavorite: (TrackEntity) -> Unit,
     onOpenTrackMenu: (TrackEntity) -> Unit,
     onEnrichAlbum: (() -> Unit)? = null,
+    onViewAlbumMetadata: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalAuraColors.current
@@ -823,27 +863,45 @@ fun TrackActionSheet(
 }
 
 /**
- * UAPP-style Technical Audio Metadata Dialog.
+ * Full Song Metadata Dialog with direct Enrich action.
  */
 @Composable
 fun TrackTechnicalInfoDialog(
     track: TrackEntity,
     artistName: String,
     albumTitle: String,
+    albumArtistName: String = artistName,
+    onEnrichMetadata: (() -> Unit)? = null,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalAuraColors.current
     val mono = LocalAuraMono.current
+    val unset = stringResource(R.string.info_not_set)
+    val dateFmt = remember { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = colors.surfaceElevated,
         title = { Text(stringResource(R.string.info_dialog_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 InfoSpecRow(stringResource(R.string.info_title), track.title)
-                InfoSpecRow(stringResource(R.string.info_artist), artistName)
-                InfoSpecRow(stringResource(R.string.info_album), albumTitle)
+                InfoSpecRow(stringResource(R.string.info_artist), artistName.ifBlank { unset })
+                InfoSpecRow(stringResource(R.string.info_album), albumTitle.ifBlank { unset })
+                if (albumArtistName.isNotBlank()) {
+                    InfoSpecRow(stringResource(R.string.info_album_artist), albumArtistName)
+                }
+                InfoSpecRow(stringResource(R.string.info_genre), track.genre.ifBlank { unset })
+                InfoSpecRow(stringResource(R.string.info_year), track.year?.toString() ?: unset)
+                if (track.trackNumber != null) {
+                    InfoSpecRow(stringResource(R.string.info_track_num), track.trackNumber.toString())
+                }
+                if (track.discNumber != null) {
+                    InfoSpecRow(stringResource(R.string.info_disc_num), track.discNumber.toString())
+                }
                 HorizontalDivider(thickness = 1.dp, color = colors.divider)
                 InfoSpecRow(stringResource(R.string.info_codec), track.codec ?: stringResource(R.string.track_unknown_codec))
                 InfoSpecRow(stringResource(R.string.info_sample_rate), "${track.sampleRateHz ?: 0} Hz")
@@ -851,6 +909,13 @@ fun TrackTechnicalInfoDialog(
                 InfoSpecRow(stringResource(R.string.info_channels), "${track.channels ?: 2} ch")
                 track.bitrateKbps?.let { InfoSpecRow(stringResource(R.string.info_bitrate), "$it kbps") }
                 InfoSpecRow(stringResource(R.string.info_duration), formatMs(track.durationMs))
+                val flags = buildList {
+                    if (track.isDsd) add("DSD")
+                    if (track.isAtmos) add("ATMOS")
+                }.joinToString(" · ")
+                if (flags.isNotEmpty()) {
+                    InfoSpecRow(stringResource(R.string.info_flags), flags)
+                }
                 track.bpm?.let { InfoSpecRow(stringResource(R.string.info_bpm), "%.1f BPM".format(it)) }
                 if (!track.musicalKey.isNullOrBlank()) {
                     InfoSpecRow(
@@ -858,19 +923,200 @@ fun TrackTechnicalInfoDialog(
                         listOfNotNull(track.musicalKey, track.musicalScale, track.camelotKey).joinToString(" "),
                     )
                 }
+                track.danceability?.let { InfoSpecRow(stringResource(R.string.info_danceability), "%.2f".format(it)) }
+                track.energy?.let { InfoSpecRow(stringResource(R.string.info_energy), "%.2f".format(it)) }
                 track.replayGainTrackDb?.let {
                     InfoSpecRow(stringResource(R.string.info_replaygain), "%+.2f dB".format(it))
                 }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
                 InfoSpecRow(stringResource(R.string.info_play_count), "${track.playCount}")
+                if (track.addedAtMs > 0L) {
+                    InfoSpecRow(stringResource(R.string.info_added_at), dateFmt.format(java.util.Date(track.addedAtMs)))
+                }
+                track.lastPlayedAtMs?.takeIf { it > 0L }?.let {
+                    InfoSpecRow(stringResource(R.string.info_last_played), dateFmt.format(java.util.Date(it)))
+                }
+                track.artUri?.takeIf { it.isNotBlank() }?.let {
+                    InfoSpecRow(stringResource(R.string.info_artwork), it)
+                }
                 Text(
-                    text = track.uri,
+                    text = "${stringResource(R.string.info_source)}: ${track.uri}",
                     style = mono.monoSm,
                     color = colors.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
         },
+        dismissButton = if (onEnrichMetadata != null) {
+            {
+                TextButton(onClick = { onDismiss(); onEnrichMetadata() }) {
+                    Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.phosphorMint)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_enrich), color = colors.phosphorMint)
+                }
+            }
+        } else null,
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_close), color = colors.signalAmber)
+            }
+        },
+    )
+}
+
+/**
+ * Album Action Overflow Sheet (`MoreVert` on any album row/card).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AlbumActionSheet(
+    album: AlbumEntity,
+    artistName: String,
+    fallbackArtUri: String?,
+    onPlayNow: () -> Unit,
+    onShuffle: () -> Unit,
+    onAddToQueue: () -> Unit,
+    onGoToArtist: () -> Unit,
+    onViewMetadata: () -> Unit,
+    onEnrichMetadata: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalAuraColors.current
+    val mono = LocalAuraMono.current
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceElevated,
+        shape = RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(bottom = 8.dp),
+            ) {
+                ArtworkThumbnail(artUri = album.artUri ?: fallbackArtUri, size = 48.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = album.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = artistName,
+                        style = mono.monoSm,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+
+            SheetActionItem(Icons.Outlined.PlayArrow, stringResource(R.string.action_play_all)) {
+                onDismiss(); onPlayNow()
+            }
+            SheetActionItem(Icons.Outlined.Shuffle, stringResource(R.string.action_shuffle)) {
+                onDismiss(); onShuffle()
+            }
+            SheetActionItem(Icons.AutoMirrored.Outlined.QueueMusic, stringResource(R.string.action_add_to_queue)) {
+                onDismiss(); onAddToQueue()
+            }
+            SheetActionItem(Icons.Outlined.Person, stringResource(R.string.action_go_to_artist)) {
+                onDismiss(); onGoToArtist()
+            }
+            HorizontalDivider(thickness = 1.dp, color = colors.divider)
+            SheetActionItem(Icons.Outlined.Info, stringResource(R.string.action_view_metadata)) {
+                onDismiss(); onViewMetadata()
+            }
+            SheetActionItem(Icons.Outlined.AutoFixHigh, stringResource(R.string.action_enrich_metadata)) {
+                onDismiss(); onEnrichMetadata()
+            }
+        }
+    }
+}
+
+/**
+ * Full Album Metadata Dialog with direct Enrich action.
+ */
+@Composable
+fun AlbumMetadataDialog(
+    album: AlbumEntity,
+    artistName: String,
+    albumTracks: List<TrackEntity>,
+    onEnrichAlbum: (() -> Unit)? = null,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalAuraColors.current
+    val unset = stringResource(R.string.info_not_set)
+
+    val totalDurationMs = remember(albumTracks) { albumTracks.sumOf { it.durationMs.coerceAtLeast(0L) } }
+    val discCount = remember(albumTracks) { albumTracks.map { it.discNumber ?: 1 }.distinct().size.coerceAtLeast(1) }
+    val genres = remember(albumTracks) {
+        albumTracks.mapNotNull { it.genre.trim().takeIf { g -> g.isNotEmpty() } }.distinct().joinToString(", ")
+    }
+    val formats = remember(albumTracks) {
+        albumTracks.map { t ->
+            "${t.codec ?: "PCM"} ${t.bitDepth ?: 16}/${(t.sampleRateHz ?: 44_100) / 1000}"
+        }.distinct().take(3).joinToString(" · ")
+    }
+    val bpms = remember(albumTracks) { albumTracks.mapNotNull { it.bpm } }
+    val totalPlays = remember(albumTracks) { albumTracks.sumOf { it.playCount } }
+    val favoritesCount = remember(albumTracks) { albumTracks.count { it.isFavorite } }
+    val artUri = album.artUri ?: albumTracks.firstOrNull { !it.artUri.isNullOrBlank() }?.artUri
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceElevated,
+        title = { Text(stringResource(R.string.album_info_dialog_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                InfoSpecRow(stringResource(R.string.info_album), album.title)
+                InfoSpecRow(stringResource(R.string.info_album_artist), artistName.ifBlank { unset })
+                InfoSpecRow(stringResource(R.string.info_year), album.year?.toString() ?: unset)
+                InfoSpecRow(stringResource(R.string.info_genre), genres.ifBlank { unset })
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                InfoSpecRow(stringResource(R.string.detail_tracks_heading), albumTracks.size.toString())
+                InfoSpecRow(stringResource(R.string.info_discs), discCount.toString())
+                InfoSpecRow(stringResource(R.string.info_total_duration), formatMs(totalDurationMs))
+                InfoSpecRow(stringResource(R.string.info_formats), formats.ifBlank { unset })
+                if (bpms.isNotEmpty()) {
+                    val min = bpms.minOrNull()?.toInt() ?: 0
+                    val max = bpms.maxOrNull()?.toInt() ?: 0
+                    InfoSpecRow(
+                        stringResource(R.string.info_bpm_range),
+                        if (min == max) "$min BPM" else "$min–$max BPM",
+                    )
+                }
+                HorizontalDivider(thickness = 1.dp, color = colors.divider)
+                InfoSpecRow(stringResource(R.string.info_play_count), totalPlays.toString())
+                InfoSpecRow(stringResource(R.string.info_favorites), favoritesCount.toString())
+                artUri?.takeIf { it.isNotBlank() }?.let {
+                    InfoSpecRow(stringResource(R.string.info_artwork), it)
+                }
+            }
+        },
+        dismissButton = if (onEnrichAlbum != null && albumTracks.isNotEmpty()) {
+            {
+                TextButton(onClick = { onDismiss(); onEnrichAlbum() }) {
+                    Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp), tint = colors.phosphorMint)
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_enrich), color = colors.phosphorMint)
+                }
+            }
+        } else null,
         confirmButton = {
             TextButton(onClick = onDismiss) {
                 Text(stringResource(R.string.action_close), color = colors.signalAmber)

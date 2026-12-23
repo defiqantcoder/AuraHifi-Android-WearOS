@@ -77,7 +77,9 @@ import com.vibeplay.app.data.LrcLine
 import com.vibeplay.app.data.LrcLyricsParser
 import com.vibeplay.app.data.WrappedShareCardRenderer
 import com.vibeplay.app.ui.AddOnsScreen
+import com.vibeplay.app.ui.AlbumActionSheet
 import com.vibeplay.app.ui.AlbumDetailScreen
+import com.vibeplay.app.ui.AlbumMetadataDialog
 import com.vibeplay.app.ui.ArtistDetailScreen
 import com.vibeplay.app.ui.LibraryDetailDestination
 import com.vibeplay.app.ui.LibraryHubScreen
@@ -89,6 +91,7 @@ import com.vibeplay.app.ui.TrackActionSheet
 import com.vibeplay.app.ui.TrackCollectionDetailScreen
 import com.vibeplay.app.ui.TrackTechnicalInfoDialog
 import com.vibeplay.app.ui.WrappedScreen
+import com.vibeplay.core.database.entity.AlbumEntity
 import com.vibeplay.core.database.entity.TrackEntity
 import com.vibeplay.core.database.WrappedReport
 import com.vibeplay.core.database.WrappedTimeframe
@@ -168,6 +171,8 @@ private fun TactileInstrumentShell(
     var detailStack by remember { mutableStateOf<List<LibraryDetailDestination>>(emptyList()) }
     var activeActionTrack by remember { mutableStateOf<TrackEntity?>(null) }
     var infoDialogTrack by remember { mutableStateOf<TrackEntity?>(null) }
+    var activeActionAlbum by remember { mutableStateOf<AlbumEntity?>(null) }
+    var infoDialogAlbum by remember { mutableStateOf<AlbumEntity?>(null) }
     var wrappedTimeframe by remember { mutableStateOf(WrappedTimeframe.LAST_30_DAYS) }
     var wrappedCustomStart by remember { mutableStateOf<Long?>(null) }
     var wrappedCustomEnd by remember { mutableStateOf<Long?>(null) }
@@ -666,6 +671,7 @@ private fun TactileInstrumentShell(
                                         snackbarHostState.showSnackbar(res.message)
                                     }
                                 },
+                                onViewAlbumMetadata = { infoDialogAlbum = album },
                                 modifier = contentModifier,
                             )
                         } else {
@@ -685,6 +691,7 @@ private fun TactileInstrumentShell(
                                 onOpenAlbum = { albumId ->
                                     detailStack = detailStack + LibraryDetailDestination.Album(albumId)
                                 },
+                                onOpenAlbumMenu = { activeActionAlbum = it },
                                 onPlayTracks = playCollection,
                                 onQueueTracks = queueCollection,
                                 onToggleFavorite = { track ->
@@ -798,6 +805,7 @@ private fun TactileInstrumentShell(
                             detailStack = detailStack + LibraryDetailDestination.Playlist(playlist.id, playlist.name)
                         },
                         onOpenTrackMenu = { activeActionTrack = it },
+                        onOpenAlbumMenu = { activeActionAlbum = it },
                         modifier = contentModifier,
                     )
                 }
@@ -1030,6 +1038,9 @@ private fun TactileInstrumentShell(
                     snackbarHostState.showSnackbar(res.message)
                 }
             },
+            onViewMetadata = {
+                currentTrack?.let { infoDialogTrack = it }
+            },
             onClose = { showNowPlaying = false },
             onTogglePlayPause = {
                 if (isPlaying) appGraph.audioEngine.pause() else appGraph.audioEngine.play()
@@ -1195,11 +1206,98 @@ private fun TactileInstrumentShell(
     }
 
     infoDialogTrack?.let { infoTrack ->
+        val album = albumsById[infoTrack.albumId]
+        val artistName = artistsById[infoTrack.artistId]?.name.orEmpty()
+        val albumArtistName = album?.let { artistsById[it.artistId]?.name }.orEmpty().ifBlank { artistName }
         TrackTechnicalInfoDialog(
             track = infoTrack,
-            artistName = artistsById[infoTrack.artistId]?.name.orEmpty(),
-            albumTitle = albumsById[infoTrack.albumId]?.title.orEmpty(),
+            artistName = artistName,
+            albumTitle = album?.title.orEmpty(),
+            albumArtistName = albumArtistName,
+            onEnrichMetadata = {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_enriching))
+                    val res = appGraph.enricher.enrichTrackMetadata(
+                        track = infoTrack,
+                        artistName = artistName,
+                        album = album,
+                    )
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
             onDismiss = { infoDialogTrack = null },
+        )
+    }
+
+    activeActionAlbum?.let { actionAlbum ->
+        val albumTracks = tracks.filter { it.albumId == actionAlbum.id }.sortedWith(
+            compareBy<TrackEntity> { it.discNumber ?: 1 }
+                .thenBy { it.trackNumber ?: Int.MAX_VALUE }
+                .thenBy { it.title.lowercase() },
+        )
+        val artistName = artistsById[actionAlbum.artistId]?.name.orEmpty()
+        val playAlbum: (Boolean) -> Unit = { shuffle ->
+            if (albumTracks.isNotEmpty()) {
+                val ordered = if (shuffle) albumTracks.shuffled() else albumTracks
+                val ids = ordered.map { it.id }
+                coroutineScope.launch {
+                    appGraph.queueManager.setQueue(ids, 0)
+                    if (shuffle) appGraph.audioEngine.setShuffleEnabled(true)
+                    appGraph.playTrackById(ids.first(), ids, 0, autoPlay = true)
+                    showNowPlaying = true
+                }
+            }
+        }
+        AlbumActionSheet(
+            album = actionAlbum,
+            artistName = artistName,
+            fallbackArtUri = albumTracks.firstOrNull { !it.artUri.isNullOrBlank() }?.artUri,
+            onPlayNow = { playAlbum(false) },
+            onShuffle = { playAlbum(true) },
+            onAddToQueue = {
+                if (albumTracks.isNotEmpty()) {
+                    coroutineScope.launch { appGraph.queueManager.addToQueue(albumTracks.map { it.id }) }
+                }
+            },
+            onGoToArtist = {
+                selectedNav = 0
+                detailStack = detailStack + LibraryDetailDestination.Artist(actionAlbum.artistId)
+            },
+            onViewMetadata = { infoDialogAlbum = actionAlbum },
+            onEnrichMetadata = {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_enriching))
+                    val res = appGraph.enricher.enrichAlbum(
+                        album = actionAlbum,
+                        artistName = artistName,
+                        tracks = albumTracks,
+                    )
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
+            onDismiss = { activeActionAlbum = null },
+        )
+    }
+
+    infoDialogAlbum?.let { infoAlbum ->
+        val albumTracks = tracks.filter { it.albumId == infoAlbum.id }
+        val artistName = artistsById[infoAlbum.artistId]?.name.orEmpty()
+        AlbumMetadataDialog(
+            album = infoAlbum,
+            artistName = artistName,
+            albumTracks = albumTracks,
+            onEnrichAlbum = {
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.status_enriching))
+                    val res = appGraph.enricher.enrichAlbum(
+                        album = infoAlbum,
+                        artistName = artistName,
+                        tracks = albumTracks,
+                    )
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            },
+            onDismiss = { infoDialogAlbum = null },
         )
     }
 }
